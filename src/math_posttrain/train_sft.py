@@ -20,7 +20,7 @@ from math_posttrain.common import (
     get_config_dir, latest_checkpoint, load_config, log, now_iso, read_jsonl, sha256_file, workspace, write_json,
 )
 from math_posttrain.formats import IGNORE_INDEX, encode
-from math_posttrain.models import resolve_model
+from math_posttrain.models import dtype_kwarg, resolve_model
 
 
 class Collator:
@@ -114,7 +114,6 @@ def main() -> None:
     model_path = resolve_model(model_spec)
 
     import torch
-    import transformers
     from torch.utils.data import Dataset
     from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer
 
@@ -143,9 +142,7 @@ def main() -> None:
 
     args = build_training_args(cfg, out_dir, len(encoded), smoke=a.smoke, max_steps=a.max_steps)
     dtype = torch.float32 if a.smoke else torch.bfloat16
-    major, minor = (int(x) for x in transformers.__version__.split('.')[:2])
-    load_kwargs = {'attn_implementation': cfg.get('attn_implementation', 'sdpa')}
-    load_kwargs['dtype' if (major, minor) >= (4, 56) else 'torch_dtype'] = dtype
+    load_kwargs = {'attn_implementation': cfg.get('attn_implementation', 'sdpa'), **dtype_kwarg(dtype)}
     model = AutoModelForCausalLM.from_pretrained(model_path, **load_kwargs)
     model.config.use_cache = False
 

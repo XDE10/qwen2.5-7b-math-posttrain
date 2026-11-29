@@ -206,14 +206,19 @@ class Grader:
         self._start()
 
     def _start(self) -> None:
+        _math_verify()
         self.pool = mp.get_context('spawn').Pool(self.workers, initializer=_worker_init)
         try:  # fail fast if workers cannot even start (otherwise every item would just time out)
             if self.pool.apply_async(_ping).get(timeout=120) != 'pong':
-                raise RuntimeError
-        except Exception:
+                raise RuntimeError('unexpected ping response')
+        except Exception as exc:
             self.pool.terminate()
-            raise RuntimeError('Grader worker processes failed to start; run as `python -m ...` '
-                               'from the repository root') from None
+            self.pool.join()
+            self.pool = None
+            raise RuntimeError(
+                f'Grader worker processes failed to start ({type(exc).__name__}: {exc}); '
+                'run as `python -m ...` from the repository root'
+            ) from exc
 
     def restart(self) -> None:
         self.pool.terminate()

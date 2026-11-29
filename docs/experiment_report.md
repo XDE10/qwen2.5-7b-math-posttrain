@@ -18,7 +18,7 @@
 ## 2. 全参 QFFT 复现与双教师对照
 
 ### 2.1 核心正向结果（`R1 QFFT-750`）
-在单卡 G4 上通过 **DeepSpeed ZeRO-2 CPU Offload + 梯度检查点 + Liger FusedLinearCrossEntropy** 实现 7B 全参训练（response-only、无 chat 标记、无 EOS，16K 窗口、有效 batch 8、LR `1e-5`、cosine 6 epochs、750 步）：
+在单卡 RTX PRO 6000（96 GB）上通过 **DeepSpeed ZeRO-2 CPU Offload + 梯度检查点 + Liger FusedLinearCrossEntropy** 实现 7B 全参训练（response-only、无 chat 标记、无 EOS，16K 窗口、有效 batch 8、LR `1e-5`、cosine 6 epochs、750 步）：
 - **竞赛 100 题**：`26.06% → 33.63%`（**`+7.56 pp`，95% CI `[+3.88, +11.44]`**，统计显著）；
 - **MATH-500**：`76.80% → 80.50%`（`+3.70 pp`）；
 - **自适应长度特征**：相比公开标准 SFT 锚点 `sft_repro`（GSM8K `2,191` tok、MATH-500 `6,837` tok、AIME24 `22,040` tok），自训 `R1 QFFT-750` 在简单题上保持短推理（GSM8K `476` tok、MATH-500 `3,115` tok），难题上自动触发长思考（AIME24 `14,651` tok），与官方 `QFFT-S1-7B` 长度分布几乎重合。
@@ -64,7 +64,7 @@
      - **混合组（mixed）中仍有 31 条正确回答被压成负优势**；
      - 本应零梯度的同质组消耗了总 `|advantage| × tokens` 更新量的 **18.35%**。
    - **根因 3 — 格式与模板错位**：MMR 沿用上游 DeepSeek 风格 `<think>...</think><answer>...</answer>` 系统提示与 `'\n</think>\n'` 格式奖，而 QFFT-750 以 `<|im_start|>answer` 训练、正式评测又切回 Qwen 默认提示模板。
-   - **根因 4 — 单卡小 batch 与高基线约束**：单张 G4 每步 8 题 × 6 抽耗时 ~17 分钟，每步仅约 4.6 个有效混合信号组；叠加新追加 2,800 题未完成逐题人工金标审校、以及 QFFT-750 本身已在竞赛集拉升 `+7.56 pp`，单卡短步预算远小于公开论文多机多卡规模（如 Laser-D 32 卡 600–900 步 × 128 题/步）。
+   - **根因 4 — 单卡小 batch 与高基线约束**：单张 RTX PRO 6000（96 GB）每步 8 题 × 6 抽耗时 ~17 分钟，每步仅约 4.6 个有效混合信号组；叠加新追加 2,800 题未完成逐题人工金标审校、以及 QFFT-750 本身已在竞赛集拉升 `+7.56 pp`，单卡短步预算远小于公开论文多机多卡规模（如 Laser-D 32 卡 600–900 步 × 128 题/步）。
 
 ---
 

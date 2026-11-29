@@ -56,8 +56,9 @@ def get_config_dir() -> Path:
 
 
 def workspace() -> Workspace:
-    data_dir = Path(os.environ.get('MATH_POSTTRAIN_DATA_DIR') or (ROOT / 'data'))
-    output_dir = Path(os.environ.get('MATH_POSTTRAIN_OUTPUT_DIR') or (ROOT / 'outputs'))
+    base_root = ROOT if (ROOT / 'configs').is_dir() else Path.cwd()
+    data_dir = Path(os.environ.get('MATH_POSTTRAIN_DATA_DIR') or (base_root / 'data'))
+    output_dir = Path(os.environ.get('MATH_POSTTRAIN_OUTPUT_DIR') or (base_root / 'outputs'))
     return Workspace(config_dir=get_config_dir(), data_dir=data_dir, output_dir=output_dir)
 
 

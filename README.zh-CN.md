@@ -45,7 +45,8 @@
 
 ## 快速开始（Clone 即一键运行）
 
-> 所有路径均通过环境变量可配（默认读取 `./data/`，输出写入 `./outputs/`），零硬编码路径。国内网络可按需设置 `HF_ENDPOINT` 镜像。
+> - 所有路径均通过环境变量可配（默认读取 `./data/`，输出写入 `./outputs/`），零硬编码路径。国内网络可按需设置 `HF_ENDPOINT` 镜像。
+> - 请为 `eval`、`train`、`rl` 三个阶段**分别创建独立的虚拟环境**（`vllm`、`trl` 与 `deepspeed` 各自锁定不同版本的 `vllm`/`transformers`）。
 
 ### 1. 安装并自检（无需 GPU）
 
@@ -78,8 +79,12 @@ pip install -r requirements/eval.txt && pip install -e . --no-deps
 # 评测已发布的主模型（支持注册表别名 / 任意 HF repo ID / 本地路径）
 bash scripts/run_eval.sh qfft_r1 qfft_r1 full
 
-# 无 GPU 时可用 fake 引擎 5 秒跑通完整评测与打分闭环：
-bash scripts/run_eval.sh base smoke_demo smoke --engine fake
+# 无 GPU 时可在临时目录离线 5 秒跑通完整评测与打分闭环（需 eval 环境中的 math-verify）：
+TMP_WS=$(mktemp -d) && mkdir -p "$TMP_WS/data/benchmarks"
+printf '{"sample_id":"math500/00","problem":"2+2","answer":"4","level":1}\n' > "$TMP_WS/data/benchmarks/math500.jsonl"
+printf '{"sample_id":"aime24/00","problem":"3*7","answer":"21"}\n' > "$TMP_WS/data/benchmarks/aime24.jsonl"
+MATH_POSTTRAIN_DATA_DIR="$TMP_WS/data" MATH_POSTTRAIN_OUTPUT_DIR="$TMP_WS/outputs" \
+  bash scripts/run_eval.sh base smoke_demo smoke --engine fake && rm -rf "$TMP_WS"
 
 # 对两个评测标签做按题配对 bootstrap 统计检验：
 math-posttrain score --tags qfft_r1,base --compare qfft_r1:base --per-problem
@@ -104,7 +109,9 @@ bash scripts/run_train_grpo.sh grpo/dapo_16k.json    # 或 DAPO-GRPO 配置
 
 ```text
 qwen2.5-7b-math-posttrain/
+├── .github/workflows/ci.yml       # CPU 持续集成（`doctor`、`pytest` 与离线 fake 评测检查）
 ├── AGENTS.md                      # 面向 AI Agent 的自动部署、运行与开发规范
+├── LICENSE                        # Apache License 2.0 开源协议
 ├── README.md                      # 英文文档（主 README）
 ├── README.zh-CN.md                # 简体中文文档
 ├── pyproject.toml                 # 打包定义、可选依赖与 `math-posttrain` CLI
@@ -130,3 +137,20 @@ qwen2.5-7b-math-posttrain/
 | `MATH_POSTTRAIN_OUTPUT_DIR` | `./outputs` | 训练权重与评测结果输出目录 |
 | `MATH_POSTTRAIN_CONFIG_DIR` | `./configs` | 自定义配置目录 |
 | `HF_ENDPOINT` | `https://huggingface.co` | 可选 Hugging Face 镜像源地址 |
+
+---
+
+## 开源协议、致谢与引用
+
+- **代码协议**：本仓库代码基于 [Apache License 2.0](LICENSE) 开源。
+- **上游模型与数据集**：基于 [`Qwen/Qwen2.5-7B-Instruct`](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct)（Apache-2.0）及公开数据集与评测集（`simplescaling/s1K-1.1`、`Elliott/Openr1-Math-46k-8192`、`HuggingFaceH4/MATH-500`、`HuggingFaceH4/aime_2024`、`math-ai/aime25`、`math-ai/amc23`、`openai/gsm8k`）构建，使用相关权重和数据时请遵守各自原始许可协议。
+- **开源生态**：感谢 `vLLM`、`TRL`、`PEFT`、`DeepSpeed`、`Liger-Kernel` 与 `Math-Verify` 等开源社区项目。
+
+```bibtex
+@misc{xde10_qwen25_math_posttrain_2026,
+  title  = {Qwen2.5-7B-Instruct Math Reasoning Post-Training (QFFT / SFT + LoRA-GRPO)},
+  author = {XDE10},
+  year   = {2026},
+  url    = {https://github.com/XDE10/qwen2.5-7b-math-posttrain}
+}
+```

@@ -39,13 +39,14 @@ All models share identical prompt tokens, native 32K RoPE (no YaRN), `temperatur
   - Switching colocated vLLM importance sampling from `sequence_mask` to `token_mask` keeps accuracy unchanged (`+0.21 pp`) on a 59-problem 2026 competition holdout while **shortening outputs by 16.8% (−1,743.5 tokens)**;
   - Detailed telemetry and offline rollout replay explain why extending MMR-DR-GRPO to 311 steps stalled (16K `dr_grpo` denominator dilution + tiny `1e-6` LoRA LR + `beta=0.04` pinning KL at `0.0022–0.0031`, compounded by MMR/cosine reward inversion giving negative advantages to 145/181 correct responses in all-correct groups).
 
-See [`results/eval_summary.md`](results/eval_summary.md) and [`docs/experiment_report.md`](docs/experiment_report.md) for full tables and technical analysis.
+See [`results/eval_summary.md`](results/eval_summary.md) and [`docs/experiment_report.md`](docs/experiment_report.md) (in Chinese) for full tables and technical analysis.
 
 ---
 
 ## Quick Start (Clone & Run)
 
-> All paths are configurable via environment variables (defaulting to `./data/` and `./outputs/`), with zero hardcoded local paths or cloud-specific coupling. Set `HF_ENDPOINT` if using a Hugging Face mirror.
+> - All paths are configurable via environment variables (defaulting to `./data/` and `./outputs/`), with zero hardcoded local paths or cloud-specific coupling. Set `HF_ENDPOINT` if using a Hugging Face mirror.
+> - Use **separate virtual environments** for `eval`, `train`, and `rl` stages because `vllm`, `trl`, and `deepspeed` pin mutually incompatible `vllm`/`transformers` versions.
 
 ### 1. Install & Self-Check (No GPU Required)
 
@@ -78,8 +79,12 @@ pip install -r requirements/eval.txt && pip install -e . --no-deps
 # Evaluate published checkpoint (accepts registry alias, any HF repo ID, or local path)
 bash scripts/run_eval.sh qfft_r1 qfft_r1 full
 
-# Zero-GPU end-to-end smoke check (5 seconds using built-in fake engine):
-bash scripts/run_eval.sh base smoke_demo smoke --engine fake
+# Zero-GPU offline end-to-end smoke check in a temp workspace (requires math-verify from eval env):
+TMP_WS=$(mktemp -d) && mkdir -p "$TMP_WS/data/benchmarks"
+printf '{"sample_id":"math500/00","problem":"2+2","answer":"4","level":1}\n' > "$TMP_WS/data/benchmarks/math500.jsonl"
+printf '{"sample_id":"aime24/00","problem":"3*7","answer":"21"}\n' > "$TMP_WS/data/benchmarks/aime24.jsonl"
+MATH_POSTTRAIN_DATA_DIR="$TMP_WS/data" MATH_POSTTRAIN_OUTPUT_DIR="$TMP_WS/outputs" \
+  bash scripts/run_eval.sh base smoke_demo smoke --engine fake && rm -rf "$TMP_WS"
 
 # Paired per-problem bootstrap comparison between two evaluated tags:
 math-posttrain score --tags qfft_r1,base --compare qfft_r1:base --per-problem
@@ -104,7 +109,9 @@ bash scripts/run_train_grpo.sh grpo/dapo_16k.json    # or DAPO-GRPO config
 
 ```text
 qwen2.5-7b-math-posttrain/
+├── .github/workflows/ci.yml       # CPU CI workflow (`doctor`, `pytest`, offline fake eval check)
 ├── AGENTS.md                      # Machine-readable guide for AI coding & deployment agents
+├── LICENSE                        # Apache License 2.0
 ├── README.md                      # English documentation
 ├── README.zh-CN.md                # Simplified Chinese documentation
 ├── pyproject.toml                 # Packaging metadata, optional extras, `math-posttrain` CLI
@@ -130,3 +137,20 @@ qwen2.5-7b-math-posttrain/
 | `MATH_POSTTRAIN_OUTPUT_DIR` | `./outputs` | Directory for training checkpoints, exports, and eval reports |
 | `MATH_POSTTRAIN_CONFIG_DIR` | `./configs` | Custom configuration directory |
 | `HF_ENDPOINT` | `https://huggingface.co` | Optional Hugging Face Hub mirror endpoint |
+
+---
+
+## License, Acknowledgements & Citation
+
+- **Code License**: Released under the [Apache License 2.0](LICENSE).
+- **Upstream Models & Datasets**: Built upon [`Qwen/Qwen2.5-7B-Instruct`](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct) (Apache-2.0) and public benchmarks/datasets (`simplescaling/s1K-1.1`, `Elliott/Openr1-Math-46k-8192`, `HuggingFaceH4/MATH-500`, `HuggingFaceH4/aime_2024`, `math-ai/aime25`, `math-ai/amc23`, `openai/gsm8k`); please follow each upstream resource's respective license.
+- **Tooling**: Powered by `vLLM`, `TRL`, `PEFT`, `DeepSpeed`, `Liger-Kernel`, and `Math-Verify`.
+
+```bibtex
+@misc{xde10_qwen25_math_posttrain_2026,
+  title  = {Qwen2.5-7B-Instruct Math Reasoning Post-Training (QFFT / SFT + LoRA-GRPO)},
+  author = {XDE10},
+  year   = {2026},
+  url    = {https://github.com/XDE10/qwen2.5-7b-math-posttrain}
+}
+```

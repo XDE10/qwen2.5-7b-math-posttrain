@@ -83,3 +83,13 @@ def max_model_len(spec: str, model_path: Path | None = None) -> int:
         if cfg_file.is_file():
             return int(read_json(cfg_file).get('max_position_embeddings', 32768))
     return 32768
+
+
+def dtype_kwarg(dtype) -> dict:
+    """Return `{'dtype': ...}` on transformers >= 4.56, else `{'torch_dtype': ...}`."""
+    import re
+    import transformers
+
+    match = re.match(r'(\d+)\.(\d+)', getattr(transformers, '__version__', '0.0'))
+    ver = (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+    return {'dtype' if ver >= (4, 56) else 'torch_dtype': dtype}

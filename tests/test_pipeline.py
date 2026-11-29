@@ -1,11 +1,13 @@
 """Core pipeline unit & zero-GPU end-to-end tests."""
 from __future__ import annotations
 
-import json
+import importlib
+import sys
+import types
 import pytest
 
-from math_posttrain import cli, decontam, formats, grading, metrics
-from math_posttrain.common import get_config_dir, load_config, read_json, write_jsonl
+from math_posttrain import cli, decontam, formats, grading, metrics, models
+from math_posttrain.common import REQUIREMENTS_DIR, get_config_dir, load_config, read_json, write_jsonl
 
 
 class _FakeTokenizer:
@@ -38,6 +40,33 @@ def test_all_shipped_configs_load_without_hardcoded_paths():
             assert forbidden not in raw, f'Found legacy hardcoded token {forbidden!r} in {path}'
         data = load_config(path.relative_to(cfg_dir).as_posix())
         assert isinstance(data, dict)
+
+
+def test_stage_requirements_cover_auto_data_prep():
+    for name in ('eval.txt', 'train.txt', 'rl.txt'):
+        raw = (REQUIREMENTS_DIR / name).read_text(encoding='utf-8').lower()
+        assert 'pandas' in raw and 'pyarrow' in raw, f'{name} must include pandas & pyarrow for auto data prep'
+
+
+def test_dtype_kwarg_adapts_to_transformers_version(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'transformers', types.SimpleNamespace(__version__='4.48.2'))
+    assert models.dtype_kwarg('bf16') == {'torch_dtype': 'bf16'}
+
+    monkeypatch.setitem(sys.modules, 'transformers', types.SimpleNamespace(__version__='5.20.2'))
+    assert models.dtype_kwarg('bf16') == {'dtype': 'bf16'}
+
+
+def test_grader_missing_math_verify_surfaces_import_error(monkeypatch):
+    real_import_module = importlib.import_module
+
+    def _block_mv(name, *args, **kwargs):
+        if name == 'math_verify' or name.startswith('math_verify.'):
+            raise ImportError('blocked for test')
+        return real_import_module(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, 'import_module', _block_mv)
+    with pytest.raises(ImportError, match='math-verify'):
+        grading.Grader(workers=1)
 
 
 def test_qfft_and_sft_encoding_invariants():

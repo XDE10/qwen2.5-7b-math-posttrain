@@ -9,7 +9,6 @@ from math_posttrain.common import load_config
 
 
 def test_mmr_reweight_group_penalizes_duplicates():
-    pytest.importorskip('trl')
     from math_posttrain.mmr_grpo import reweight_group
 
     rewards = np.array([2.0, 2.0, 2.0], dtype=np.float32)
@@ -24,7 +23,6 @@ def test_mmr_reweight_group_penalizes_duplicates():
 
 
 def test_cosine_reward_bounds():
-    pytest.importorskip('trl')
     from math_posttrain.mmr_grpo import cosine_reward
 
     assert math.isclose(cosine_reward(True, 0, 16384), 1.0, rel_tol=1e-6)
@@ -46,7 +44,6 @@ def test_grpo_configs_build_cleanly(tmp_path):
 
 
 def test_mmr_reward_groups_and_format_scoring():
-    pytest.importorskip('trl')
     pytest.importorskip('math_verify')
     from math_posttrain.mmr_grpo import MmrReward
 

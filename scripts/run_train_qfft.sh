@@ -7,10 +7,23 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 
-CONFIG="${1:-train/qfft_r1.json}"
-shift $(( $# >= 1 ? 1 : 0 ))
+if [[ $# -ge 1 && "${1}" != -* ]]; then
+  CONFIG="$1"
+  shift
+else
+  CONFIG="train/qfft_r1.json"
+fi
 
-PY="${PYTHON:-python3}"
+if [[ -n "${PYTHON:-}" ]]; then
+  PY="$PYTHON"
+elif command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
+  PY="python3"
+elif command -v python >/dev/null 2>&1 && python -c "import sys" >/dev/null 2>&1; then
+  PY="python"
+else
+  echo "Error: Python 3 interpreter not found. Set PYTHON=/path/to/python." >&2
+  exit 1
+fi
 export PYTHONPATH="$REPO/src${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONUTF8=1
 

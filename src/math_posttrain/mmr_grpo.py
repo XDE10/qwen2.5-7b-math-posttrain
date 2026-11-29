@@ -4,7 +4,15 @@ from __future__ import annotations
 from math import cos, pi
 
 import numpy as np
-from trl import GRPOTrainer
+
+try:
+    from trl import GRPOTrainer
+except ImportError:  # Allow importing pure-NumPy helpers (reweight_group, cosine_reward) without TRL.
+    class GRPOTrainer:  # type: ignore[no-redef]
+        def __init__(self, *args, **kwargs):
+            raise ImportError(
+                'trl is required for MmrDRGRPOTrainer. Install with: pip install -r requirements/rl.txt'
+            )
 
 from math_posttrain.grading import _math_verify, _parse_gold, clean_reference
 

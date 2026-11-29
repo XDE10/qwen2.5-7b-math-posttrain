@@ -32,6 +32,8 @@ Operational guide for autonomous AI coding and deployment agents working in `qwe
 | `configs/` | `eval.json`, `deepspeed_zero2.json`, `decontam_review.json`, `train/*.json`, `grpo/*.json` |
 | `scripts/` | One-click bash wrappers: `run_eval.sh`, `run_train_qfft.sh`, `run_train_grpo.sh` |
 | `tests/` | Fast unit & zero-GPU E2E tests (`test_pipeline.py`, `test_mmr_grpo.py`) |
+| `LICENSE` | Apache License 2.0 |
+| `.github/workflows/ci.yml` | CPU CI workflow (`doctor`, `pytest`, offline fake eval entrypoint check) |
 
 ## 3. Environment Setup Matrix
 
@@ -98,6 +100,7 @@ math-posttrain prepare-data --all                # run all three
 # Auto-fetches benchmarks if missing, runs resumable vLLM generation, then grades with Math-Verify
 bash scripts/run_eval.sh qfft_r1 qfft_r1 full
 bash scripts/run_eval.sh base base full
+# Note: `mmr50_lora` is a LoRA adapter; merge it first (see 5.5) before passing to vLLM / `run_eval.sh`.
 
 # Paired bootstrap significance test between two tags
 math-posttrain score --tags qfft_r1,base --compare qfft_r1:base --per-problem
@@ -109,7 +112,7 @@ math-posttrain score --tags qfft_r1,base --compare qfft_r1:base --per-problem
 # Auto-prepares data/train/r1_qfft.jsonl if missing
 bash scripts/run_train_qfft.sh                        # configs/train/qfft_r1.json
 bash scripts/run_train_qfft.sh train/sft_r1.json      # SFT baseline
-# Append `--resume` to continue from the latest checkpoint-* in outputs/runs/<run_name>
+bash scripts/run_train_qfft.sh --resume               # resume default config from latest checkpoint-*
 ```
 
 ### 5.5 Train LoRA-GRPO / MMR-DR-GRPO & Merge Weights
@@ -118,6 +121,7 @@ bash scripts/run_train_qfft.sh train/sft_r1.json      # SFT baseline
 # Auto-prepares data/train/rl_pool.jsonl if missing; starts from HF qfft_r1 by default
 bash scripts/run_train_grpo.sh                        # configs/grpo/mmr_dr50.json
 bash scripts/run_train_grpo.sh grpo/dapo_16k.json     # DAPO-GRPO config
+bash scripts/run_train_grpo.sh --resume               # resume default config from latest checkpoint-*
 
 # Standalone LoRA merge (if trained with --no-merge or merging published adapter)
 math-posttrain merge-lora \

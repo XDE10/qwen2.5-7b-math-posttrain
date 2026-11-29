@@ -9,7 +9,7 @@ import argparse
 from pathlib import Path
 
 from math_posttrain.common import log, now_iso, write_json
-from math_posttrain.models import resolve_model
+from math_posttrain.models import dtype_kwarg, resolve_model
 
 
 def merge(base: str | Path, adapter: str | Path, out: str | Path, *, smoke: bool = False) -> Path:
@@ -24,7 +24,7 @@ def merge(base: str | Path, adapter: str | Path, out: str | Path, *, smoke: bool
 
     dtype = torch.float32 if smoke else torch.bfloat16
     device = 'cuda' if torch.cuda.is_available() and not smoke else 'cpu'
-    model = AutoModelForCausalLM.from_pretrained(base_path, torch_dtype=dtype, device_map=device)
+    model = AutoModelForCausalLM.from_pretrained(base_path, device_map=device, **dtype_kwarg(dtype))
     model = PeftModel.from_pretrained(model, str(adapter_path)).merge_and_unload(safe_merge=True)
     model.config.use_cache = True
     model.save_pretrained(out_path, safe_serialization=True, max_shard_size='5GB')

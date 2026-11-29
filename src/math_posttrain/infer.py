@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 
 from math_posttrain.formats import messages
-from math_posttrain.models import resolve_model
+from math_posttrain.models import dtype_kwarg, resolve_model
 
 
 def main() -> None:
@@ -28,7 +28,7 @@ def main() -> None:
     model_path = resolve_model(a.model)
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
-    model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=dtype, device_map='auto')
+    model = AutoModelForCausalLM.from_pretrained(model_path, device_map='auto', **dtype_kwarg(dtype))
 
     if a.adapter:
         from peft import PeftModel
