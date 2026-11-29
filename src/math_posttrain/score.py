@@ -40,11 +40,32 @@ def score_one(grader: Grader, out_dir: Path, rows: dict, *, benchmark_sha256: st
             )
         if protocol.get('limit'):
             rows = dict(list(rows.items())[:protocol['limit']])
-        expected = {(sid, draw) for sid in rows for draw in range(protocol['n'])}
-        if raw.keys() != expected or len(raw) != len(raw_rows):
+        if protocol.get('n') is not None:
+            expected = {(sid, draw) for sid in rows for draw in range(protocol['n'])}
+            if raw.keys() != expected or len(raw) != len(raw_rows):
+                raise RuntimeError(
+                    f'{out_dir}: incomplete draws ({len(expected - raw.keys())} missing, '
+                    f'{len(raw.keys() - expected)} unexpected, {len(raw_rows) - len(raw)} duplicates)'
+                )
+
+    if require_gradable and (not id_path.is_file() or protocol.get('n') is None):
+        if len(raw) != len(raw_rows):
+            raise RuntimeError(f'{out_dir}: duplicate (sample_id, draw) rows in legacy raw.jsonl')
+        by_sid: dict[str, list[int]] = {}
+        for sid, draw in raw:
+            if sid in rows:
+                by_sid.setdefault(sid, []).append(draw)
+        missing_sids = sorted(set(rows) - set(by_sid))
+        if missing_sids:
             raise RuntimeError(
-                f'{out_dir}: incomplete draws ({len(expected - raw.keys())} missing, '
-                f'{len(raw.keys() - expected)} unexpected, {len(raw_rows) - len(raw)} duplicates)'
+                f'{out_dir}: incomplete legacy evaluation ({len(missing_sids)}/{len(rows)} benchmark problems missing)'
+            )
+        draw_counts = {len(draws) for draws in by_sid.values()}
+        non_contig = [sid for sid, draws in by_sid.items() if sorted(draws) != list(range(len(draws)))]
+        if len(draw_counts) != 1 or non_contig:
+            raise RuntimeError(
+                f'{out_dir}: uneven or non-contiguous draw indices in legacy evaluation '
+                f'(counts={sorted(draw_counts)}, bad_problems={len(non_contig)})'
             )
 
     legacy_identity = (not id_path.is_file()) or any(k not in protocol for k in REQUIRED_IDENTITY_KEYS)
@@ -135,6 +156,14 @@ def score_one(grader: Grader, out_dir: Path, rows: dict, *, benchmark_sha256: st
             cluster = grader.majority_cluster([g['pred'] if g['status'] in ('correct', 'wrong') else None for g in group])
             majority[sid] = bool(cluster) and group[cluster[0]]['correct']
 
+    protocol_summary = {
+        k: protocol.get(k)
+        for k in ('temperature', 'top_p', 'seed', 'max_model_len', 'max_tokens_cap', 'engine', 'prompt_tokenizer')
+        if k in protocol
+    }
+    if 'system_prompt' in protocol:
+        protocol_summary['system_prompt_sha256'] = sha256_text(str(protocol['system_prompt']))
+
     summary = summarize(records, rows, majority or None)
     summary['budget_curve_no_forcing'] = budget_curve(records)
     summary.update(
@@ -144,7 +173,9 @@ def score_one(grader: Grader, out_dir: Path, rows: dict, *, benchmark_sha256: st
         benchmark_problems=len(rows),
         benchmark_sha256=protocol.get('benchmark_sha256') or benchmark_sha256,
         max_model_len=protocol.get('max_model_len'),
+        protocol_summary=protocol_summary or None,
         legacy_identity=legacy_identity,
+        expected_n_verified=bool(id_path.is_file() and protocol.get('n') is not None),
         status_counts=status_counts,
         how_counts=how_counts,
     )
@@ -232,6 +263,10 @@ def main() -> None:
                     f"trunc={summary['truncation_rate']:.3f}")
 
     def _check_pair_protocol(left: str, right: str, bname: str, ls: dict, rs: dict) -> tuple[bool, list[str]]:
+        if set(ls.get('per_problem_acc', {})) != set(rs.get('per_problem_acc', {})):
+            raise RuntimeError(
+                f'Paired comparison {left}:{right} on {bname} mismatched sample_id sets'
+            )
         ln_map, rn_map = ls.get('per_problem_n'), rs.get('per_problem_n')
         if ln_map is not None and rn_map is not None:
             if ln_map != rn_map:
@@ -253,9 +288,19 @@ def main() -> None:
         unverified = bool(ls.get('legacy_identity') or rs.get('legacy_identity'))
         if unverified:
             notes.append('legacy_identity: protocol unverified')
+        lp_sum = ls.get('protocol_summary') or {}
+        rp_sum = rs.get('protocol_summary') or {}
+        for field in ('temperature', 'top_p', 'seed', 'max_model_len', 'max_tokens_cap',
+                      'system_prompt_sha256', 'prompt_tokenizer', 'engine'):
+            if field in lp_sum and field in rp_sum and lp_sum[field] != rp_sum[field]:
+                if field in ('prompt_tokenizer', 'system_prompt_sha256'):
+                    notes.append(f'{field} differs')
+                else:
+                    notes.append(f'{field} differs ({left}={lp_sum[field]}, {right}={rp_sum[field]})')
         lml, rml = ls.get('max_model_len'), rs.get('max_model_len')
-        if lml is not None and rml is not None and lml != rml:
-            notes.append(f'max_model_len differs ({left}={lml}, {right}={rml})')
+        if 'max_model_len' not in lp_sum or 'max_model_len' not in rp_sum:
+            if lml is not None and rml is not None and lml != rml:
+                notes.append(f'max_model_len differs ({left}={lml}, {right}={rml})')
         return unverified, notes
 
     comparisons, per_problem = [], []

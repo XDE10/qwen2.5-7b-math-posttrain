@@ -21,7 +21,7 @@
 
 ## 核心实测结果（统一 32K 原生口径，`mean@n`，Tier-A 仓内可复算）
 
-所有模型采用完全一致的 prompt token、原生 32K RoPE（无 YaRN；`qwen_math` 保持原生 4K）、`temperature=0.6`、`top_p=0.95`、逐题逐次固定种子与 `Math-Verify 0.9.0` 判分（截取最后一个 `<|im_start|>answer` 或 `</think>` 之后文本，纯 Instruct 底座无标签时退回全文；优先匹配最后一个 `\boxed{}`，多框多解尝试去重拼接，无框时启用尾段表达式回退；无 LLM 复核；每模型 4,599 条，全部 8 个主表模型 `grader_failure_rate = 0.0`）。下表全部主结果与配对置信区间均为 **Tier-A（仓内零 GPU 复算）**，可直接运行 `math-posttrain verify-results` 从 [`results/per_problem_ledger.json`](results/per_problem_ledger.json) 独立核验：
+所有模型采用完全一致的 prompt token、原生 32K RoPE（无 YaRN；`qwen_math` 保持原生 4K）、`temperature=0.6`、`top_p=0.95`、逐题逐次固定种子与 `Math-Verify 0.9.0` 判分（优先截取最后一个 `<|im_start|>answer` 之后文本，缺失时再截取 `</think>` 之后文本，纯 Instruct 底座无标签时退回全文；优先匹配最后一个 `\boxed{}`，多框多解尝试去重拼接，无框时启用尾段表达式回退；无 LLM 复核；**完整五项每模型 4,599 条**，全部 8 个主表模型 `grader_failure_rate = 0.0`）。下表全部主结果与配对置信区间均为 **Tier-A（仓内零 GPU 复算）**，可直接运行 `math-posttrain verify-results` 从 [`results/per_problem_ledger.json`](results/per_problem_ledger.json) 独立核验：
 
 | 模型 | AIME24 (×16) | AIME25 (×16) | AMC23 (×8) | **竞赛 100 题** | MATH-500 (×4) | GSM8K (×1) | 备注 |
 |---|---:|---:|---:|---:|---:|---:|---|
@@ -48,7 +48,7 @@
 ## 快速开始（Clone 即一键运行）
 
 > - 所有路径均通过环境变量可配（默认读取 `./data/`，输出写入 `./outputs/`），零硬编码路径。国内网络可按需设置 `HF_ENDPOINT` 镜像。
-> - 请为 `eval`、`train`、`rl` 三个阶段**分别创建独立的虚拟环境**（`vllm`、`trl` 与 `deepspeed` 各自锁定不同版本的 `vllm`/`transformers`）。
+> - 请为 `eval`、`train`、`rl` 三个阶段**分别创建独立的虚拟环境**（`vllm`、`trl` 与 `deepspeed` 各自锁定不同版本的 `vllm`/`transformers`）。**平台与 Python 要求**：CPU 开发/单测/账本复算支持 `Python >= 3.10`（Linux/macOS/Windows）；GPU `eval`（`vllm==0.33.0`）与 `rl`（`vllm==0.32.0`）需 **Linux + Python 3.11–3.12**。
 
 ### 1. 安装并自检（无需 GPU）
 
@@ -56,13 +56,15 @@
 git clone https://github.com/XDE10/qwen2.5-7b-math-posttrain.git
 cd qwen2.5-7b-math-posttrain
 
-pip install -e ".[dev,data]"
+pip install -e ".[dev,data]" "math-verify[antlr4_13_2]==0.9.0"
 math-posttrain doctor
 math-posttrain verify-results
 pytest -q
 ```
 
-### 2. 一键推理（直接调用已发布的 Hugging Face 模型）
+### 2. 一键推理演示（Transformers，直接调用已发布的 Hugging Face 模型）
+
+> 本命令为轻量 Transformers 交互演示（默认最多生成 `4,096` 个新 token 且跳过特殊 token），不同于正式 32K 原生 RoPE vLLM 评测口径（AIME24 上 `R1 QFFT-750` 归档均长 `14,651` token）。
 
 ```bash
 pip install -e ".[infer]"
@@ -70,7 +72,7 @@ pip install -e ".[infer]"
 # 使用主线 R1 QFFT-750 模型推理
 math-posttrain infer --prompt "Find all real values of x such that x^2 - 5x + 6 = 0."
 
-# 叠加 MMR-50 LoRA Adapter 推理
+# 叠加 MMR-50 LoRA Adapter 推理（自动校验基座模型匹配）
 math-posttrain infer --adapter mmr50_lora --prompt "Find the remainder when 2^100 is divided by 7."
 ```
 
@@ -79,7 +81,7 @@ math-posttrain infer --adapter mmr50_lora --prompt "Find the remainder when 2^10
 ```bash
 pip install -r requirements/eval.txt && pip install -e . --no-deps
 
-# 评测已发布的主模型（支持注册表别名 / 任意 HF repo ID / 本地路径）
+# 评测已发布的主模型（支持注册表别名，或任意兼容 Qwen2.5 tokenizer 的 HF repo ID / 本地路径）
 bash scripts/run_eval.sh qfft_r1 qfft_r1 full
 
 # 无 GPU 时可在临时目录离线 5 秒跑通完整评测与打分闭环（需 eval 环境中的 math-verify）：

@@ -21,7 +21,7 @@ Trained weights are hosted on Hugging Face Hub and load directly via `transforme
 
 ## Key Benchmark Results (Unified 32K Native RoPE, `mean@n`, Tier-A Recomputable)
 
-All models share identical prompt tokens, native 32K RoPE (no YaRN; `qwen_math` uses native 4K), `temperature=0.6`, `top_p=0.95`, deterministic per-(problem, draw) seeds, and `Math-Verify 0.9.0` grading (final segment after the last `<|im_start|>answer` / `</think>`, or full text for plain Instruct models without either tag; last `\boxed{}` first, comma-joined distinct boxes for multi-answer questions, and Math-Verify tail fallback when unboxed; no LLM judge; 4,599 generations per model: AIME24 ×16, AIME25 ×16, AMC23 ×8, MATH-500 ×4, GSM8K ×1; `grader_failure_rate = 0.0` across all 8 primary models). Every formal score and paired bootstrap CI below is **Tier-A recomputable on CPU** from [`results/per_problem_ledger.json`](results/per_problem_ledger.json) via `math-posttrain verify-results`:
+All models share identical prompt tokens, native 32K RoPE (no YaRN; `qwen_math` uses native 4K), `temperature=0.6`, `top_p=0.95`, deterministic per-(problem, draw) seeds, and `Math-Verify 0.9.0` grading (final segment after the last `<|im_start|>answer` or, if absent, `</think>`, falling back to full text for plain Instruct models; last `\boxed{}` first, comma-joined distinct boxes for multi-answer questions, and Math-Verify tail fallback when unboxed; no LLM judge; **4,599 generations per complete 5-benchmark model**: AIME24 ×16, AIME25 ×16, AMC23 ×8, MATH-500 ×4, GSM8K ×1; `grader_failure_rate = 0.0` across all 8 primary models). Every formal score and paired bootstrap CI below is **Tier-A recomputable on CPU** from [`results/per_problem_ledger.json`](results/per_problem_ledger.json) via `math-posttrain verify-results`:
 
 | Model | AIME24 (×16) | AIME25 (×16) | AMC23 (×8) | **Comp100** | MATH-500 (×4) | GSM8K (×1) | Notes |
 |---|---:|---:|---:|---:|---:|---:|---|
@@ -48,7 +48,7 @@ See [`results/eval_summary.md`](results/eval_summary.md), [`results/provenance.j
 ## Quick Start (Clone & Run)
 
 > - All paths are configurable via environment variables (defaulting to `./data/` and `./outputs/`), with zero hardcoded local paths or cloud-specific coupling. Set `HF_ENDPOINT` if using a Hugging Face mirror.
-> - Use **separate virtual environments** for `eval`, `train`, and `rl` stages because `vllm`, `trl`, and `deepspeed` pin mutually incompatible `vllm`/`transformers` versions.
+> - Use **separate virtual environments** for `eval`, `train`, and `rl` stages because `vllm`, `trl`, and `deepspeed` pin mutually incompatible `vllm`/`transformers` versions. **Platform & Python matrix**: CPU dev/tests/ledger verification support Python `>= 3.10` on Linux/macOS/Windows; GPU `eval` (`vllm==0.33.0`) and `rl` (`vllm==0.32.0`) require **Linux + Python 3.11–3.12**.
 
 ### 1. Install & Self-Check (No GPU Required)
 
@@ -56,13 +56,15 @@ See [`results/eval_summary.md`](results/eval_summary.md), [`results/provenance.j
 git clone https://github.com/XDE10/qwen2.5-7b-math-posttrain.git
 cd qwen2.5-7b-math-posttrain
 
-pip install -e ".[dev,data]"
+pip install -e ".[dev,data]" "math-verify[antlr4_13_2]==0.9.0"
 math-posttrain doctor
 math-posttrain verify-results
 pytest -q
 ```
 
-### 2. One-Click Inference (Published Hugging Face Weights)
+### 2. One-Click Inference Demo (Transformers, Published Hugging Face Weights)
+
+> This CLI is a quick Transformers demo (default `--max-new-tokens 4096`, `skip_special_tokens=True`), distinct from the formal 32K native-RoPE vLLM evaluation protocol (where AIME24 `R1 QFFT-750` averages `14,651` tokens).
 
 ```bash
 pip install -e ".[infer]"
@@ -70,7 +72,7 @@ pip install -e ".[infer]"
 # Primary R1 QFFT-750 checkpoint
 math-posttrain infer --prompt "Find all real values of x such that x^2 - 5x + 6 = 0."
 
-# With companion MMR-50 LoRA adapter
+# With companion MMR-50 LoRA adapter (base-adapter compatibility is verified automatically)
 math-posttrain infer --adapter mmr50_lora --prompt "Find the remainder when 2^100 is divided by 7."
 ```
 
@@ -79,7 +81,7 @@ math-posttrain infer --adapter mmr50_lora --prompt "Find the remainder when 2^10
 ```bash
 pip install -r requirements/eval.txt && pip install -e . --no-deps
 
-# Evaluate published checkpoint (accepts registry alias, any HF repo ID, or local path)
+# Evaluate published checkpoint (accepts registry alias, or any Qwen2.5-tokenizer-compatible HF repo ID / local path)
 bash scripts/run_eval.sh qfft_r1 qfft_r1 full
 
 # Zero-GPU offline end-to-end smoke check in a temp workspace (requires math-verify from eval env):

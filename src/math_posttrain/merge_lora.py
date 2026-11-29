@@ -9,16 +9,19 @@ import argparse
 from pathlib import Path
 
 from math_posttrain.common import log, now_iso, write_json
-from math_posttrain.models import dtype_kwarg, resolve_model
+from math_posttrain.models import dtype_kwarg, resolve_model, verify_adapter_base
 
 
-def merge(base: str | Path, adapter: str | Path, out: str | Path, *, smoke: bool = False) -> Path:
+def merge(base: str | Path, adapter: str | Path, out: str | Path, *, smoke: bool = False,
+          allow_base_mismatch: bool = False) -> Path:
+    base_path = resolve_model(str(base))
+    adapter_path = resolve_model(str(adapter))
+    verify_adapter_base(str(base), base_path, str(adapter), adapter_path, allow_mismatch=allow_base_mismatch)
+
     import torch
     from peft import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    base_path = resolve_model(str(base))
-    adapter_path = resolve_model(str(adapter))
     out_path = Path(out)
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -43,9 +46,10 @@ def main() -> None:
     p.add_argument('--base', required=True, help='Base model alias, HF repo ID, or local path')
     p.add_argument('--adapter', required=True, help='LoRA adapter HF repo ID or local path')
     p.add_argument('--out', required=True, help='Output directory for merged weights')
+    p.add_argument('--allow-base-mismatch', action='store_true', help='Bypass LoRA base-model compatibility check')
     p.add_argument('--smoke', action='store_true', help='Run on CPU in fp32')
     a = p.parse_args()
-    merge(a.base, a.adapter, a.out, smoke=a.smoke)
+    merge(a.base, a.adapter, a.out, smoke=a.smoke, allow_base_mismatch=a.allow_base_mismatch)
 
 
 if __name__ == '__main__':

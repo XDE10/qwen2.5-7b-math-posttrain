@@ -38,15 +38,15 @@ Operational guide for autonomous AI coding and deployment agents working in `qwe
 
 ## 3. Environment Setup Matrix
 
-Use **separate virtual environments** for `eval`, `train`, and `rl` because `vllm`, `trl`, and `deepspeed` pin different `torch`/`transformers` versions. Python `>= 3.10` is required.
+Use **separate virtual environments** for `eval`, `train`, and `rl` because `vllm`, `trl`, and `deepspeed` pin different `torch`/`transformers` versions. CPU dev/tests require Python `>= 3.10`; GPU `eval` (`vllm==0.33.0`) and `rl` (`vllm==0.32.0`) require **Linux + Python 3.11–3.12**.
 
-| Target Workflow | Hardware Required | Install Commands |
+| Target Workflow | Hardware / Platform | Install Commands |
 |---|---|---|
-| **CPU Dev / Tests / Data Prep** | CPU only | `pip install -e ".[dev,data]"` |
-| **Inference (Transformers / PEFT)** | 1× GPU (≥16 GB bf16) or CPU | `pip install -e ".[infer]"` |
-| **Evaluation (vLLM 32K + Math-Verify)** | 1× GPU (≥24 GB; ≥48 GB for full 32K batching) | `pip install -r requirements/eval.txt && pip install -e . --no-deps` |
-| **Full-Param QFFT / SFT Training** | 1× GPU (≥80 GB VRAM) + ≥128 GB Host RAM | Keep system CUDA-matched `torch`, then `pip install -r requirements/train.txt && pip install -e . --no-deps` |
-| **LoRA-GRPO / MMR-DR-GRPO Training** | 1× GPU (≥80 GB VRAM recommended for 16K rollouts) | `pip install -r requirements/rl.txt && pip install -e . --no-deps` |
+| **CPU Dev / Tests / Data Prep** | CPU only (Python ≥3.10) | `pip install -e ".[dev,data]" "math-verify[antlr4_13_2]==0.9.0"` |
+| **Inference Demo (Transformers / PEFT)** | 1× GPU (≥16 GB bf16) or CPU | `pip install -e ".[infer]"` |
+| **Evaluation (vLLM 32K + Math-Verify)** | Linux, Python 3.11–3.12, 1× GPU (≥24 GB; ≥48 GB for full 32K) | `pip install -r requirements/eval.txt && pip install -e . --no-deps` |
+| **Full-Param QFFT / SFT Training** | Linux, 1× GPU (≥80 GB VRAM) + ≥128 GB Host RAM | Keep system CUDA-matched `torch`, then `pip install -r requirements/train.txt && pip install -e . --no-deps` |
+| **LoRA-GRPO / MMR-DR-GRPO Training** | Linux, Python 3.11–3.12, 1× GPU (≥80 GB VRAM recommended) | `pip install -r requirements/rl.txt && pip install -e . --no-deps` |
 
 > If operating behind a restricted network or in mainland China, set `export HF_ENDPOINT=https://hf-mirror.com` before running data preparation or model downloads.
 
@@ -96,7 +96,7 @@ math-posttrain prepare-data --rl --rl-limit 400  # decontaminated OpenR1 pool ->
 math-posttrain prepare-data --all                # run all three
 ```
 
-### 5.3 Evaluate Any Model (Alias, HF Repo ID, or Local Path)
+### 5.3 Evaluate Any Qwen2.5-Tokenizer-Compatible Model (Alias, HF Repo ID, or Local Path)
 
 ```bash
 # Auto-fetches benchmarks if missing, runs resumable vLLM generation, then grades with Math-Verify

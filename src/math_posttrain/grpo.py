@@ -14,11 +14,12 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from math_posttrain.common import (
-    JsonlAppender, latest_checkpoint, load_config, log, now_iso, read_jsonl, workspace, write_json,
+    JsonlAppender, latest_checkpoint, load_config, log, now_iso, read_json, read_jsonl, sha256_file, workspace,
+    write_json,
 )
 from math_posttrain.formats import messages
 from math_posttrain.grading import Grader, last_box_without_final_tag
-from math_posttrain.models import resolve_model
+from math_posttrain.models import describe_artifact, resolve_model, sanitize_adapter_export
 
 
 class FinalAnswerReward:
@@ -59,15 +60,23 @@ class FinalAnswerReward:
                 fb_grades = self._grade([(text, ref) for _, text, ref in candidates])
                 for (idx, _, _), grade in zip(candidates, fb_grades, strict=True):
                     results[idx] = {**grade, 'how': 'last_box_fallback'}
+        bad_refs = [r['status'] for r in results if r['status'] in ('no_reference', 'ref_unparsed')]
+        if bad_refs:
+            raise ValueError(f'RL prompt pool contains ungradable reference answer(s): {Counter(bad_refs)}')
         counts = Counter(r['status'] for r in results)
         self.calls += 1
         step = getattr(trainer_state, 'global_step', None)
         self.journal.write({'step': step, 'call': self.calls, 'time': now_iso(), 'counts': dict(counts)})
         log_metric = kwargs.get('log_metric')
         if callable(log_metric):
-            for status in ('correct', 'wrong', 'no_answer'):
+            for status in ('correct', 'wrong', 'no_answer', 'timeout', 'error'):
                 log_metric(f'reward/{status}_frac', counts[status] / len(results))
-        return [1.0 if r['status'] == 'correct' else 0.0 for r in results]
+        # Exclude unresolved grader timeouts/errors via None (supported by TRL 1.17.1) instead of turning
+        # infrastructure failures into 0.0 reward signal that corrupts group advantages.
+        return [
+            1.0 if r['status'] == 'correct' else (None if r['status'] in ('timeout', 'error') else 0.0)
+            for r in results
+        ]
 
 
 SEMANTIC_GRPO_KEYS = frozenset({
@@ -168,6 +177,77 @@ def load_pool(pool_path: Path) -> list[dict]:
     return rows
 
 
+_RL_IDENTITY_CFG_KEYS = (
+    'loss_type', 'learning_rate', 'lr_scheduler_type', 'lr_scheduler_kwargs', 'warmup_steps',
+    'max_steps', 'num_generations', 'per_device_train_batch_size', 'gradient_accumulation_steps',
+    'max_prompt_tokens', 'max_completion_length', 'temperature', 'top_p', 'beta', 'epsilon',
+    'epsilon_high', 'scale_rewards', 'mask_truncated_completions', 'vllm_importance_sampling_mode',
+    'last_box_fallback', 'optim', 'lora', 'mmr_dr_grpo', 'seed',
+)
+
+
+def build_rl_run_identity(cfg: dict, pool_sha256: str, init_model_identity: dict | None = None, *,
+                          max_steps_override: int | None = None) -> dict:
+    ident = {
+        'kind': 'grpo',
+        'run_name': cfg['run_name'],
+        'pool_sha256': pool_sha256,
+        'max_steps_override': max_steps_override,
+        'config': {k: cfg.get(k) for k in _RL_IDENTITY_CFG_KEYS if k in cfg},
+    }
+    if init_model_identity is not None:
+        ident['init_model'] = init_model_identity
+    return ident
+
+
+def validate_dapo_prompt_lengths(tokenizer, pool: list[dict], max_prompt_tokens: int) -> None:
+    """Fail fast if any non-MMR GRPO prompt exceeds `max_prompt_tokens`."""
+    too_long = []
+    for row in pool:
+        rendered = tokenizer.apply_chat_template(
+            messages(row['question']), tokenize=True, add_generation_prompt=True, return_dict=False,
+        )
+        n_tok = len(rendered['input_ids']) if hasattr(rendered, 'keys') and 'input_ids' in rendered else len(rendered)
+        if n_tok > max_prompt_tokens:
+            too_long.append((row['sample_id'], n_tok))
+    if too_long:
+        preview = ', '.join(f'{sid} ({n} tok)' for sid, n in too_long[:5])
+        raise ValueError(
+            f'{len(too_long)} prompt(s) exceed max_prompt_tokens={max_prompt_tokens}: {preview}'
+        )
+
+
+def _check_or_write_rl_identity(out_dir: Path, identity: dict, *, resume: bool, phase: str) -> bool:
+    """Verify run identity on --resume (before overwriting anything) or write on fresh start.
+
+    Returns True when resuming a legacy checkpoint directory that lacks `run_identity.json`.
+    """
+    id_path = out_dir / 'run_identity.json'
+    if resume:
+        if not id_path.is_file():
+            if phase == 'post_model':
+                log(f'WARNING: {out_dir}: legacy_run_identity (prior checkpoint identity unverified on --resume)')
+                write_json(out_dir / 'legacy_resume_note.json', {
+                    'resumed': now_iso(),
+                    'legacy_run_identity': True,
+                    'note': 'Resumed from checkpoint directory without prior run_identity.json; prior stage unverified.',
+                    'current_identity': identity,
+                })
+            return True
+        prev = read_json(id_path).get('identity', {})
+        keys = ('kind', 'pool_sha256', 'config') if phase == 'pre_model' else ('kind', 'pool_sha256', 'config', 'init_model')
+        mismatches = [k for k in keys if prev.get(k) != identity.get(k)]
+        if mismatches:
+            raise RuntimeError(
+                f'{id_path}: --resume identity mismatch on {", ".join(mismatches)}; '
+                'use matching model/pool/config or a new --out directory'
+            )
+        return False
+    if phase == 'post_model':
+        write_json(id_path, {'identity': identity, 'updated': now_iso()})
+    return False
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--config', default='grpo/mmr_dr50.json', help='Config path under configs/ or filesystem')
@@ -191,12 +271,21 @@ def main() -> None:
             raise FileNotFoundError(
                 f'--resume requested, but no checkpoint-* directory exists under {out_dir}'
             )
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     pool_path = Path(a.pool) if a.pool else ws.data_dir / cfg['pool_file']
     pool = load_pool(pool_path)
+    pool_sha = sha256_file(pool_path)
+    pre_identity = build_rl_run_identity(cfg, pool_sha, max_steps_override=a.max_steps)
+    _check_or_write_rl_identity(out_dir, pre_identity, resume=a.resume, phase='pre_model')
+
     model_spec = a.model or cfg['init_model']
     model_path = resolve_model(model_spec)
+    init_model_id = describe_artifact(model_spec, model_path, kind='model')
+    full_identity = build_rl_run_identity(
+        cfg, pool_sha, init_model_identity=init_model_id, max_steps_override=a.max_steps,
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    legacy_resume = _check_or_write_rl_identity(out_dir, full_identity, resume=a.resume, phase='post_model')
 
     import torch
     from datasets import Dataset
@@ -216,6 +305,7 @@ def main() -> None:
         from math_posttrain.mmr_grpo import JinaEmbeddings, MmrDRGRPOTrainer, MmrReward, training_messages
         prompt_fn = training_messages
     else:
+        validate_dapo_prompt_lengths(tok, pool, int(cfg['max_prompt_tokens']))
         prompt_fn = messages
 
     dataset = Dataset.from_list([
@@ -266,17 +356,19 @@ def main() -> None:
         adapter_dir = out_dir / 'adapter'
         trainer.save_model(str(adapter_dir))
         tok.save_pretrained(str(adapter_dir))
+        sanitize_adapter_export(adapter_dir, model_spec, model_path)
 
     merge_adapter = cfg.get('merge_adapter', True) and not a.no_merge
     if merge_adapter:
         from math_posttrain.merge_lora import merge
-        merge(model_path, adapter_dir, out_dir / 'merged', smoke=a.smoke)
+        merge(model_spec, adapter_dir, out_dir / 'merged', smoke=a.smoke)
 
     write_json(out_dir / 'grpo_summary.json', {
         'run_name': run_name,
         'steps': trainer.state.global_step,
         'adapter_dir': str(adapter_dir),
         'merged_dir': str(out_dir / 'merged') if merge_adapter else None,
+        'legacy_run_identity': legacy_resume,
         'wall_hours': round((time.monotonic() - t0) / 3600, 3),
         'completed': now_iso(),
     })

@@ -19,12 +19,13 @@ from pathlib import Path
 
 from math_posttrain.common import (
     JsonlAppender, gpu_profile, load_config, log, now_iso, read_json, read_jsonl,
-    sha256_file, sha256_json, sha256_text, workspace, write_json, write_jsonl,
+    sha256_file, sha256_json, workspace, write_json, write_jsonl,
 )
-from math_posttrain.formats import SYSTEM_PROMPT, prompt_ids
-from math_posttrain.models import max_model_len, registry, resolve_model, resolve_tokenizer
+from math_posttrain.formats import IM_END, SYSTEM_PROMPT, prompt_ids
+from math_posttrain.models import describe_artifact, max_model_len, resolve_model, resolve_tokenizer
 
 STOP_IDS = [151645, 151643]  # <|im_end|>, <|endoftext|>
+STOP_TOKENS = (IM_END, '<|endoftext|>')
 
 
 def draw_seed(base: int, sample_id: str, draw: int) -> int:
@@ -140,59 +141,36 @@ def _default_tag(model_spec: str) -> str:
     return clean.replace('/', '_')
 
 
-_MODEL_FINGERPRINT_FILES = (
-    'config.json', 'generation_config.json', 'adapter_config.json',
-    'model.safetensors.index.json', 'p1_model_identity.json',
-)
-_TOKENIZER_FINGERPRINT_FILES = (
-    'tokenizer.json', 'tokenizer_config.json', 'special_tokens_map.json',
-    'added_tokens.json', 'chat_template.jinja', 'vocab.json', 'merges.txt',
-)
+_describe_artifact = describe_artifact
 
 
-def _dir_fingerprint(path: Path, filenames: tuple[str, ...], *, include_weights: bool = False) -> dict:
-    files = {}
-    for name in filenames:
-        fp = path / name
-        if fp.is_file():
-            files[name] = sha256_file(fp)
-    out: dict = {'files_sha256': files}
-    if include_weights:
-        weights = sorted(list(path.glob('*.safetensors')) + list(path.glob('*.bin')))
-        if weights:
-            out['weights_sha256'] = {w.name: sha256_file(w) for w in weights}
-    return out
-
-
-def _snapshot_revision(resolved_path: Path | None) -> str | None:
-    if resolved_path is not None and resolved_path.parent.name == 'snapshots' and len(resolved_path.name) >= 7:
-        return resolved_path.name
-    return None
-
-
-def _describe_artifact(spec: str, resolved_path: Path | None, *, kind: str, tok=None) -> dict:
-    models = registry()
-    info: dict = {'spec': spec}
-    if spec in models:
-        entry = models[spec]
-        info['repo'] = entry['repo']
-        if entry.get('revision'):
-            info['revision'] = entry['revision']
-    elif '/' in spec and not Path(spec).exists():
-        info['repo'] = spec
-    snap_rev = _snapshot_revision(resolved_path)
-    if snap_rev:
-        info['resolved_revision'] = snap_rev
-    if resolved_path is not None and resolved_path.is_dir():
-        fnames = _TOKENIZER_FINGERPRINT_FILES if kind == 'tokenizer' else _MODEL_FINGERPRINT_FILES
-        info['fingerprint'] = _dir_fingerprint(
-            resolved_path, fnames, include_weights=(kind == 'model'),
+def verify_qwen_tokenizer_compat(prompt_tok, model_tok, sample_prompt_id_lists: list[list[int]]) -> None:
+    """Ensure the target model tokenizer matches the frozen Qwen2.5 prompt token IDs and stop token IDs."""
+    for expected_id, expected_tok in zip(STOP_IDS, STOP_TOKENS, strict=True):
+        got_id = model_tok.convert_tokens_to_ids(expected_tok)
+        got_tok = model_tok.convert_ids_to_tokens(expected_id)
+        if got_id != expected_id or got_tok != expected_tok:
+            raise ValueError(
+                f'Target model tokenizer is incompatible with frozen Qwen2.5 stop token {expected_tok!r}: '
+                f'expected id={expected_id}, got id={got_id} / token={got_tok!r}'
+            )
+    if len(model_tok) != len(prompt_tok):
+        raise ValueError(
+            f'Target model tokenizer vocab size ({len(model_tok)}) != prompt tokenizer ({len(prompt_tok)})'
         )
-    if tok is not None:
-        tpl = getattr(tok, 'chat_template', None)
-        if tpl is not None:
-            info['chat_template_sha256'] = sha256_text(str(tpl))
-    return info
+    checked_ids: set[int] = set()
+    for ids in sample_prompt_id_lists:
+        for tid in ids:
+            if tid in checked_ids:
+                continue
+            checked_ids.add(tid)
+            pt = prompt_tok.convert_ids_to_tokens(tid)
+            mt = model_tok.convert_ids_to_tokens(tid)
+            if pt != mt:
+                raise ValueError(
+                    f'Target model tokenizer disagrees with prompt tokenizer on token id {tid}: '
+                    f'prompt={pt!r} vs model={mt!r}. This evaluator requires a Qwen2.5-compatible tokenizer.'
+                )
 
 
 def main() -> None:
@@ -234,12 +212,15 @@ def main() -> None:
     max_len = min(max_model_len(a.model, model_path), int(ev['max_model_len']))
 
     tok = None
+    model_tok = None
     tok_spec = a.tokenizer or 'base'
     tok_path = None
     if a.engine == 'vllm' or a.tokenizer:
         from transformers import AutoTokenizer
         tok_path = resolve_tokenizer(tok_spec)
         tok = AutoTokenizer.from_pretrained(tok_path)
+        if a.engine == 'vllm' and model_path is not None:
+            model_tok = AutoTokenizer.from_pretrained(model_path)
 
     if a.engine == 'vllm':
         resolved_model_id = _describe_artifact(a.model, model_path, kind='model')
@@ -254,11 +235,16 @@ def main() -> None:
         vllm_tok_id = {'engine': 'fake'}
 
     jobs, answers, plans = [], {}, {}
+    compat_checked = False
     for name in names:
         spec = {**suite[name]} if name in suite else {'n': 1}
         rows = read_jsonl(bench_dir / f'{name}.jsonl')
         if spec.get('limit'):
             rows = rows[:spec['limit']]
+        if not compat_checked and tok is not None and model_tok is not None and rows:
+            sample_ids = [prompt_ids(tok, r['problem']) for r in rows[:3]]
+            verify_qwen_tokenizer_compat(tok, model_tok, sample_ids)
+            compat_checked = True
         max_tokens = spec.get('max_tokens')
         out_dir = evals_root / tag / name
         protocol = {

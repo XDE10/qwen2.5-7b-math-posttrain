@@ -107,6 +107,155 @@ def test_resume_fails_before_model_resolution(tmp_path, monkeypatch):
         grpo.main()
 
 
+def test_final_answer_reward_excludes_timeouts_and_rejects_bad_references(tmp_path):
+    from math_posttrain.common import JsonlAppender
+    from math_posttrain.grpo import FinalAnswerReward
+
+    class _Tok:
+        def batch_decode(self, ids, skip_special_tokens=False):
+            return [f'text_{i}' for i in range(len(ids))]
+
+    class _StubGrader:
+        def __init__(self, statuses):
+            self.statuses = list(statuses)
+
+        def grade_many(self, items, strict=False):
+            if len(items) == len(self.statuses):
+                return [{'status': s, 'how': s} for s in self.statuses]
+            # Retry still fails
+            return [{'status': 'timeout', 'how': 'timeout'} for _ in items]
+
+    journal_path = tmp_path / 'journal.jsonl'
+    with JsonlAppender(journal_path) as journal:
+        reward = FinalAnswerReward(_Tok(), _StubGrader(['correct', 'wrong', 'timeout', 'error']), journal)
+        out = reward(
+            prompts=['p'] * 4,
+            completions=[[{'content': 'a'}]] * 4,
+            completion_ids=[[1]] * 4,
+            reference_answer=['1', '2', '3', '4'],
+        )
+        assert out == [1.0, 0.0, None, None]
+
+        bad_reward = FinalAnswerReward(_Tok(), _StubGrader(['correct', 'ref_unparsed']), journal)
+        with pytest.raises(ValueError, match='ungradable reference'):
+            bad_reward(
+                prompts=['p'] * 2,
+                completions=[[{'content': 'a'}]] * 2,
+                completion_ids=[[1]] * 2,
+                reference_answer=['1', 'bad'],
+            )
+
+
+def test_training_resume_identity_mismatch_and_legacy_compat(tmp_path, monkeypatch):
+    from math_posttrain import grpo, train_sft
+    from math_posttrain.common import read_json, write_json, write_jsonl
+
+    def _boom(*args, **kwargs):
+        raise AssertionError('resolve_model must not be called when pre-model run_identity mismatches')
+
+    monkeypatch.setattr(train_sft, 'resolve_model', _boom)
+    monkeypatch.setattr(grpo, 'resolve_model', _boom)
+
+    # SFT mismatch before model download and without touching tokenization.json
+    sft_dir = tmp_path / 'sft_run'
+    (sft_dir / 'checkpoint-10').mkdir(parents=True)
+    tok_file = sft_dir / 'tokenization.json'
+    write_json(tok_file, {'preserved': True})
+    sft_data = tmp_path / 'sft.jsonl'
+    write_jsonl(sft_data, [{'index': 0, 'question': 'q', 'response': 'r\n<|im_start|>answer\n\\boxed{1}'}])
+    write_json(sft_dir / 'run_identity.json', {
+        'identity': {'kind': 'sft', 'data_sha256': '0' * 64, 'config': {}, 'init_model': {'spec': 'base'}},
+    })
+    monkeypatch.setattr('sys.argv', [
+        'train_sft', '--config', 'train/qfft_r1.json', '--data', str(sft_data), '--out', str(sft_dir), '--resume',
+    ])
+    with pytest.raises(RuntimeError, match='identity mismatch'):
+        train_sft.main()
+    assert read_json(tok_file) == {'preserved': True}
+
+    # GRPO mismatch before model download
+    rl_dir = tmp_path / 'rl_run'
+    (rl_dir / 'checkpoint-10').mkdir(parents=True)
+    rl_pool = tmp_path / 'pool.jsonl'
+    write_jsonl(rl_pool, [{'sample_id': 'p/0', 'question': '2+2', 'reference_answer': '4'}])
+    write_json(rl_dir / 'run_identity.json', {
+        'identity': {'kind': 'grpo', 'pool_sha256': '0' * 64, 'config': {}, 'init_model': {'spec': 'qfft_r1'}},
+    })
+    monkeypatch.setattr('sys.argv', [
+        'grpo', '--config', 'grpo/mmr_dr50.json', '--pool', str(rl_pool), '--out', str(rl_dir), '--resume',
+    ])
+    with pytest.raises(RuntimeError, match='identity mismatch'):
+        grpo.main()
+
+    # Legacy dir without run_identity.json warns and writes legacy_resume_note.json without back-signing
+    legacy_dir = tmp_path / 'legacy_rl'
+    legacy_dir.mkdir()
+    is_legacy = grpo._check_or_write_rl_identity(legacy_dir, {'kind': 'grpo'}, resume=True, phase='post_model')
+    assert is_legacy is True
+    assert not (legacy_dir / 'run_identity.json').exists()
+    assert read_json(legacy_dir / 'legacy_resume_note.json')['legacy_run_identity'] is True
+
+
+def test_lora_portable_export_and_base_mismatch_guard(tmp_path):
+    from math_posttrain.common import read_json, write_json
+    from math_posttrain.models import sanitize_adapter_export, verify_adapter_base
+
+    base_a = tmp_path / 'hub' / 'models--XDE10--Qwen2.5-7B-Math-QFFT-R1' / 'snapshots' / '2afcc6360893fd8955aa15c61145f7f391c64a85'
+    base_b = tmp_path / 'hub' / 'models--Qwen--Qwen2.5-7B-Instruct' / 'snapshots' / 'a09a35458c702b33eeacc393d103063234e8bc28'
+    for d, payload in ((base_a, b'AAAA'), (base_b, b'BBBB')):
+        d.mkdir(parents=True)
+        (d / 'config.json').write_text('{"arch":"qwen2"}\n', encoding='utf-8')
+        (d / 'model.safetensors').write_bytes(payload)
+
+    adapter_dir = tmp_path / 'adapter'
+    adapter_dir.mkdir()
+    write_json(adapter_dir / 'adapter_config.json', {'base_model_name_or_path': str(base_a), 'r': 64})
+    sanitize_adapter_export(adapter_dir, 'qfft_r1', base_a)
+
+    sanitized_cfg = read_json(adapter_dir / 'adapter_config.json')
+    assert sanitized_cfg['base_model_name_or_path'] == 'XDE10/Qwen2.5-7B-Math-QFFT-R1'
+    assert (adapter_dir / 'adapter_base_identity.json').is_file()
+
+    # Registry adapter mmr50_lora matches qfft_r1, rejects base
+    verify_adapter_base('qfft_r1', base_a, 'mmr50_lora', adapter_dir)
+    with pytest.raises(ValueError, match='requires base'):
+        verify_adapter_base('base', base_b, 'mmr50_lora', adapter_dir)
+    verify_adapter_base('base', base_b, 'mmr50_lora', adapter_dir, allow_mismatch=True)
+
+    # Local exported adapter rejects mismatched base
+    with pytest.raises(ValueError, match='expects base'):
+        verify_adapter_base('base', base_b, str(adapter_dir), adapter_dir)
+
+
+def test_dapo_prompt_length_guard_and_train_wrappers_skip_prepare(tmp_path):
+    import shutil
+    import subprocess
+    from math_posttrain.common import ROOT
+    from math_posttrain.grpo import validate_dapo_prompt_lengths
+
+    class _Tok:
+        def apply_chat_template(self, msgs, tokenize=True, add_generation_prompt=True, return_dict=False):
+            return list(range(len(msgs[1]['content'])))
+
+    validate_dapo_prompt_lengths(_Tok(), [{'sample_id': 'ok/0', 'question': 'short'}], max_prompt_tokens=10)
+    with pytest.raises(ValueError, match='exceed max_prompt_tokens=10'):
+        validate_dapo_prompt_lengths(_Tok(), [{'sample_id': 'long/0', 'question': 'x' * 25}], max_prompt_tokens=10)
+
+    bash = shutil.which('bash')
+    if bash:
+        env = dict(**__import__('os').environ, PYTHON='echo', MATH_POSTTRAIN_DATA_DIR=str(tmp_path / 'empty_data'))
+        for script, extra in (
+            ('run_train_qfft.sh', ['--resume', '--data', str(tmp_path / 'custom.jsonl')]),
+            ('run_train_grpo.sh', ['--resume', '--pool', str(tmp_path / 'custom.jsonl')]),
+        ):
+            res = subprocess.run(
+                [bash, str(ROOT / 'scripts' / script), *extra],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=60,
+            )
+            assert res.returncode == 0, res.stderr + '\n' + res.stdout
+            assert 'prepare_data' not in res.stdout
+
+
 def test_mmr_reward_groups_and_format_scoring():
     pytest.importorskip('math_verify')
     from math_posttrain.mmr_grpo import MmrReward

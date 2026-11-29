@@ -9,30 +9,34 @@ from __future__ import annotations
 import argparse
 
 from math_posttrain.formats import messages
-from math_posttrain.models import dtype_kwarg, resolve_model
+from math_posttrain.models import dtype_kwarg, resolve_model, verify_adapter_base
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--model', default='qfft_r1', help='Model alias, HF repo ID, or local path (default: qfft_r1)')
     p.add_argument('--adapter', help='Optional LoRA adapter alias (e.g. mmr50_lora), HF repo ID, or local path')
+    p.add_argument('--allow-base-mismatch', action='store_true', help='Bypass LoRA base-model compatibility check')
     p.add_argument('--prompt', help='Math problem to solve (omit for interactive REPL)')
     p.add_argument('--max-new-tokens', type=int, default=4096)
     p.add_argument('--temperature', type=float, default=0.6)
     p.add_argument('--top-p', type=float, default=0.95)
     a = p.parse_args()
 
+    model_path = resolve_model(a.model)
+    adapter_path = resolve_model(a.adapter) if a.adapter else None
+    if adapter_path is not None:
+        verify_adapter_base(a.model, model_path, a.adapter, adapter_path, allow_mismatch=a.allow_base_mismatch)
+
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    model_path = resolve_model(a.model)
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
     model = AutoModelForCausalLM.from_pretrained(model_path, device_map='auto', **dtype_kwarg(dtype))
 
-    if a.adapter:
+    if adapter_path is not None:
         from peft import PeftModel
-        adapter_path = resolve_model(a.adapter)
         model = PeftModel.from_pretrained(model, str(adapter_path))
 
     def answer_one(question: str) -> str:

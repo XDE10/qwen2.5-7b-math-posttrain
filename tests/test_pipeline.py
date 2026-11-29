@@ -544,3 +544,93 @@ def test_abbreviated_flags_missing_raw_and_per_problem_n_mismatch(tmp_path):
             '--tags', 'left_tag,right_tag', '--benchmarks', 'math500',
             '--compare', 'left_tag:right_tag', '--workers', '1',
         ])
+
+
+def test_legacy_incomplete_rejected_and_compare_annotates_sampling_diffs(tmp_path):
+    pytest.importorskip('math_verify')
+    bench_dir = tmp_path / 'bench'
+    bench_path = bench_dir / 'math500.jsonl'
+    write_jsonl(bench_path, [
+        {'sample_id': 'm/0', 'problem': '2+2', 'answer': '4'},
+        {'sample_id': 'm/1', 'problem': '3+3', 'answer': '6'},
+    ])
+    bsha = sha256_file(bench_path)
+
+    # Incomplete legacy directory (only 1 of 2 benchmark problems) must fail under --require-gradable
+    legacy_dir = tmp_path / 'legacy_partial'
+    write_jsonl(legacy_dir / 'raw.jsonl', [
+        {'sample_id': 'm/0', 'draw': 0, 'text': formats.ANSWER_SEP + r'\boxed{4}', 'tokens': 10, 'finish_reason': 'stop'},
+    ])
+    rows = {'m/0': {'sample_id': 'm/0', 'answer': '4'}, 'm/1': {'sample_id': 'm/1', 'answer': '6'}}
+    with grading.Grader(workers=1) as grader:
+        with pytest.raises(RuntimeError, match='incomplete legacy evaluation'):
+            score.score_one(grader, legacy_dir, rows, require_gradable=True)
+
+    # Paired comparison annotates differing sampling temperature in protocol_notes instead of silently mixing
+    evals_root = tmp_path / 'evals'
+    for tag, temp in (('tag_t06', 0.6), ('tag_t00', 0.0)):
+        d = evals_root / tag / 'math500'
+        write_json(d / 'identity.json', {
+            'protocol': {
+                'model': 'base',
+                'resolved_model': {'engine': 'fake', 'spec': 'base'},
+                'prompt_tokenizer': {'engine': 'fake'},
+                'vllm_tokenizer': {'engine': 'fake'},
+                'benchmark': 'math500',
+                'benchmark_sha256': bsha,
+                'n': 1,
+                'limit': None,
+                'temperature': temp,
+                'top_p': 0.95,
+                'max_model_len': 32768,
+                'seed': 42,
+                'system_prompt': formats.SYSTEM_PROMPT,
+                'engine': 'fake',
+            },
+        })
+        write_jsonl(d / 'raw.jsonl', [
+            {'sample_id': 'm/0', 'draw': 0, 'text': formats.ANSWER_SEP + r'\boxed{4}', 'tokens': 10, 'finish_reason': 'stop'},
+            {'sample_id': 'm/1', 'draw': 0, 'text': formats.ANSWER_SEP + r'\boxed{6}', 'tokens': 10, 'finish_reason': 'stop'},
+        ])
+
+    assert cli.main([
+        'score', '--evals-root', str(evals_root), '--bench-dir', str(bench_dir),
+        '--tags', 'tag_t06,tag_t00', '--benchmarks', 'math500',
+        '--compare', 'tag_t06:tag_t00', '--require-gradable', '--workers', '1',
+    ]) == 0
+    res = read_json(evals_root / 'results.json')
+    notes = res['comparisons'][0]['protocol_notes']
+    assert any('temperature differs' in n for n in notes)
+
+
+def test_generate_qwen_tokenizer_compat_rejects_shuffled_and_wrong_stop_ids():
+    from math_posttrain.generate import verify_qwen_tokenizer_compat
+
+    class _Tok:
+        def __init__(self, vocab_map, size=152000):
+            self._id_to_tok = dict(vocab_map)
+            self._tok_to_id = {v: k for k, v in vocab_map.items()}
+            self._size = size
+
+        def __len__(self):
+            return self._size
+
+        def convert_tokens_to_ids(self, tok):
+            return self._tok_to_id.get(tok)
+
+        def convert_ids_to_tokens(self, tid):
+            return self._id_to_tok.get(tid)
+
+    base_vocab = {10: 'hello', 20: 'world', 151645: '<|im_end|>', 151643: '<|endoftext|>'}
+    ptok = _Tok(base_vocab)
+    verify_qwen_tokenizer_compat(ptok, _Tok(base_vocab), [[10, 20]])
+
+    # Wrong stop token ID
+    bad_stop = _Tok({10: 'hello', 20: 'world', 999: '<|im_end|>', 151643: '<|endoftext|>'})
+    with pytest.raises(ValueError, match='stop token'):
+        verify_qwen_tokenizer_compat(ptok, bad_stop, [[10, 20]])
+
+    # Same vocab size and same stop IDs, but shuffled normal token IDs
+    shuffled = _Tok({10: 'DIFFERENT', 20: 'world', 151645: '<|im_end|>', 151643: '<|endoftext|>'})
+    with pytest.raises(ValueError, match='disagrees with prompt tokenizer'):
+        verify_qwen_tokenizer_compat(ptok, shuffled, [[10, 20]])

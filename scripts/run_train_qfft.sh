@@ -24,13 +24,31 @@ else
   echo "Error: Python 3 interpreter not found. Set PYTHON=/path/to/python." >&2
   exit 1
 fi
-export PYTHONPATH="$REPO/src${PYTHONPATH:+:$PYTHONPATH}"
+case "$(uname -s 2>/dev/null || echo '')" in
+  MINGW*|MSYS*|CYGWIN*)
+    SRC_DIR="$(cygpath -w "$REPO/src" 2>/dev/null || echo "$REPO/src")"
+    export PYTHONPATH="$SRC_DIR${PYTHONPATH:+;$PYTHONPATH}"
+    ;;
+  *)
+    export PYTHONPATH="$REPO/src${PYTHONPATH:+:$PYTHONPATH}"
+    ;;
+esac
 export PYTHONUTF8=1
 
-DATA_FILE="${MATH_POSTTRAIN_DATA_DIR:-$REPO/data}/train/r1_qfft.jsonl"
-if [[ ! -f "$DATA_FILE" ]]; then
-  echo "==> Preparing decontaminated R1 QFFT dataset from public Hugging Face sources..."
-  "$PY" -m math_posttrain.prepare_data --sft
+SKIP_PREP=0
+for arg in "$@"; do
+  case "$arg" in
+    --resume|--data|--data=*) SKIP_PREP=1 ;;
+  esac
+done
+
+if [[ "$SKIP_PREP" -eq 0 ]]; then
+  CFG_DATA="$("$PY" -c "import sys; from math_posttrain.common import load_config; print(load_config(sys.argv[1]).get('data', 'train/r1_qfft.jsonl'))" "$CONFIG" 2>/dev/null || echo "train/r1_qfft.jsonl")"
+  DATA_FILE="${MATH_POSTTRAIN_DATA_DIR:-$REPO/data}/$CFG_DATA"
+  if [[ "$CFG_DATA" == "train/r1_qfft.jsonl" && ! -f "$DATA_FILE" ]]; then
+    echo "==> Preparing decontaminated R1 QFFT dataset from public Hugging Face sources..."
+    "$PY" -m math_posttrain.prepare_data --sft
+  fi
 fi
 
 echo "==> Launching single-GPU training: config=$CONFIG"
