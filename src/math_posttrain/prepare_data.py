@@ -63,6 +63,8 @@ S1K_SPEC = {
     'sha256': '10352d1f67d21b95385a364e8cc5a111a82603071acd4e36b0cbfbd6fc628c81',
 }
 OPENR1_RL_REPO = 'Elliott/Openr1-Math-46k-8192'
+OPENR1_RL_REVISION = 'bd025079093aec0409f535a5b2cae1c28019d917'
+OPENR1_RL_SPLIT = 'train'
 
 
 def download_pinned(spec: dict) -> bytes:
@@ -197,38 +199,135 @@ def build_sft_dataset(out_path: Path | None = None, bench_dir: Path | None = Non
     return out
 
 
-def build_rl_pool(out_path: Path | None = None, bench_dir: Path | None = None,
-                  limit: int = 400, seed: int = 2025) -> Path:
-    """Build a decontaminated RL prompt pool directly from public Elliott/Openr1-Math-46k-8192."""
-    from datasets import load_dataset
+def select_clean_rl_pool(records_iter, benchmarks: dict, *, limit: int, batch_size: int = 256) -> tuple[list[dict], dict]:
+    """Scan a deterministic record stream in batches, deduplicating and decontaminating until `limit` rows are found.
 
-    ws = workspace()
-    out = Path(out_path) if out_path else ws.train_data / 'rl_pool.jsonl'
-    benchmarks = _ensure_benchmarks(Path(bench_dir) if bench_dir else ws.benchmarks)
+    All reported counts are frozen at the exact stream position where the `limit`-th clean prompt is collected,
+    so the selected rows and every manifest counter are invariant to `batch_size`.
+    """
+    if limit <= 0:
+        raise ValueError(f'limit must be positive, got {limit}')
+    if batch_size <= 0:
+        raise ValueError(f'batch_size must be positive, got {batch_size}')
 
-    log(f'Loading {OPENR1_RL_REPO} from Hugging Face...')
-    ds = load_dataset(OPENR1_RL_REPO, split='train').shuffle(seed=seed)
+    clean: list[dict] = []
+    seen: set[str] = set()
+    seen_ids: set[str] = set()
+    batch: list[dict] = []
+    skipped_empty = 0
+    deduped_in_pool = 0
+    scanned_candidates = 0
+    dropped_contaminated = 0
+    final_skipped_empty = 0
+    final_deduped_in_pool = 0
 
-    rows, seen = [], set()
-    for i, r in enumerate(ds):
+    def _flush() -> bool:
+        nonlocal scanned_candidates, dropped_contaminated, final_skipped_empty, final_deduped_in_pool
+        if not batch:
+            return False
+        flagged: set[str] = set()
+        pairs = [(r['_uid'], r['question']) for r in batch]
+        for items in benchmarks.values():
+            flagged |= {f['train_id'] for f in decontam.find_flags(pairs, items)}
+        for cand in batch:
+            if cand['sample_id'] in seen_ids:
+                raise ValueError(f"Duplicate source sample_id detected in RL stream: {cand['sample_id']!r}")
+            seen_ids.add(cand['sample_id'])
+            scanned_candidates += 1
+            if cand['_uid'] in flagged:
+                dropped_contaminated += 1
+                continue
+            clean.append({
+                'sample_id': cand['sample_id'],
+                'question': cand['question'],
+                'reference_answer': cand['reference_answer'],
+            })
+            if len(clean) == limit:
+                final_skipped_empty = cand['_skipped_empty']
+                final_deduped_in_pool = cand['_deduped_in_pool']
+                return True
+        batch.clear()
+        return False
+
+    for i, r in enumerate(records_iter):
         question = str(r.get('problem') or r.get('question') or '').strip()
         answer = str(r.get('answer') or r.get('solution') or '').strip()
         if not question or not answer:
+            skipped_empty += 1
             continue
         key = ' '.join(decontam.words(question))
-        if not key or key in seen:
+        if not key:
+            skipped_empty += 1
             continue
+        if key in seen:
+            deduped_in_pool += 1
+            continue
+        sid = str(r.get('sample_id') or f'openr1/{i:05d}')
         seen.add(key)
-        rows.append({'sample_id': f'openr1/{i:05d}', 'question': question, 'reference_answer': answer})
-        if len(rows) >= max(limit * 2, limit + 100):
+        batch.append({
+            '_uid': f'stream/{i}',
+            'sample_id': sid,
+            'question': question,
+            'reference_answer': answer,
+            '_skipped_empty': skipped_empty,
+            '_deduped_in_pool': deduped_in_pool,
+        })
+        if len(batch) >= batch_size and _flush():
             break
 
-    flagged = set()
-    for items in benchmarks.values():
-        flagged |= {f['train_id'] for f in decontam.find_flags([(r['sample_id'], r['question']) for r in rows], items)}
-    clean = [r for r in rows if r['sample_id'] not in flagged][:limit]
+    if len(clean) < limit:
+        _flush()
+    if len(clean) < limit:
+        raise RuntimeError(
+            f'RL pool shortfall: requested {limit} clean prompts, only found {len(clean)} '
+            f'after scanning {scanned_candidates} unique candidates ({dropped_contaminated} contaminated)'
+        )
+    return clean, {
+        'requested_limit': limit,
+        'actual_rows': len(clean),
+        'scanned_candidates': scanned_candidates,
+        'dropped_contaminated': dropped_contaminated,
+        'deduped_in_pool': final_deduped_in_pool,
+        'skipped_empty': final_skipped_empty,
+    }
+
+
+def build_rl_pool(out_path: Path | None = None, bench_dir: Path | None = None,
+                  limit: int = 400, seed: int = 2025) -> Path:
+    """Build a deterministic decontaminated RL prompt pool from pinned Elliott/Openr1-Math-46k-8192."""
+    import datasets
+
+    ws = workspace()
+    out = Path(out_path) if out_path else ws.train_data / 'rl_pool.jsonl'
+    bdir = Path(bench_dir) if bench_dir else ws.benchmarks
+    benchmarks = _ensure_benchmarks(bdir)
+    benchmark_sha256s = {
+        name: sha256_file(bdir / f'{name}.jsonl')
+        for name in sorted(BENCHMARKS)
+        if (bdir / f'{name}.jsonl').is_file()
+    }
+
+    log(f'Loading {OPENR1_RL_REPO}@{OPENR1_RL_REVISION[:12]} ({OPENR1_RL_SPLIT}) from Hugging Face...')
+    ds = datasets.load_dataset(
+        OPENR1_RL_REPO, revision=OPENR1_RL_REVISION, split=OPENR1_RL_SPLIT,
+    ).shuffle(seed=seed)
+
+    clean, stats = select_clean_rl_pool(ds, benchmarks, limit=limit)
     write_jsonl(out, clean)
-    log(f'Built RL pool: {len(clean)} decontaminated prompts (removed {len(flagged)} flagged) -> {out}')
+    write_json(out.with_suffix('.manifest.json'), {
+        'created': now_iso(),
+        'source': {'repo': OPENR1_RL_REPO, 'revision': OPENR1_RL_REVISION, 'split': OPENR1_RL_SPLIT},
+        'seed': seed,
+        **stats,
+        'count_scope': 'Exact prefix of shuffled stream up to the limit-th clean prompt (batch-size invariant)',
+        'benchmark_sha256s': benchmark_sha256s,
+        'datasets_version': getattr(datasets, '__version__', 'unknown'),
+        'sha256': sha256_file(out),
+    })
+    log(
+        f'Built RL pool: {len(clean)} decontaminated prompts '
+        f'(dropped {stats["dropped_contaminated"]} contaminated across {stats["scanned_candidates"]} unique candidates) -> {out}'
+    )
     return out
 
 

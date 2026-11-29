@@ -14,7 +14,7 @@ except ImportError:  # Allow importing pure-NumPy helpers (reweight_group, cosin
                 'trl is required for MmrDRGRPOTrainer. Install with: pip install -r requirements/rl.txt'
             )
 
-from math_posttrain.grading import _math_verify, _parse_gold, clean_reference
+from math_posttrain.grading import _math_verify, _parse_gold, _timeout, clean_reference
 
 SYSTEM_PROMPT = (
     'A conversation between User and Assistant. The user asks a question, and the Assistant solves it. '
@@ -133,6 +133,13 @@ def cosine_reward(correct: bool, length: int, cap: int) -> float:
 
 
 class MmrReward:
+    """In-process MMR-DR-GRPO format + cosine reward.
+
+    Uses ``grading._timeout(5)`` for Math-Verify calls (5s ``signal.alarm`` on POSIX; disabled on
+    Windows where ``signal.alarm`` is unavailable). Unlike ``grading.Grader``, this reward runs
+    in-process without an outer worker-process timeout.
+    """
+
     __name__ = 'mmr_format_cosine'
 
     def __init__(self, tokenizer, cfg: dict, embed):
@@ -183,15 +190,16 @@ class MmrReward:
         return adjusted
 
     def _score_group(self, eligible, texts, completion_ids, reference, sid, formats, length_stops, correct):
-        gold = _parse_gold(self.mv, clean_reference(reference), 5)
+        t = _timeout(5)
+        gold = _parse_gold(self.mv, clean_reference(reference), t)
         if not gold:
             raise ValueError(f'MMR cannot parse the reference for {sid}')
         for i in eligible:
             answer = [] if length_stops[i] else self.mv.parse(
                 texts[i], extraction_mode='first_match', extraction_config=[self.answer_extraction],
-                raise_on_error=True,
+                parsing_timeout=t, raise_on_error=True,
             )
-            correct[i] = bool(answer and self.mv.verify(gold, answer, raise_on_error=True))
+            correct[i] = bool(answer and self.mv.verify(gold, answer, timeout_seconds=t, raise_on_error=True))
         base = [
             float(formats[i]) + 2 * cosine_reward(correct[i], len(completion_ids[i]), self.cap)
             for i in eligible

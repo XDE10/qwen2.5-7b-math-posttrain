@@ -1,0 +1,104 @@
+{
+  "schema_version": "1.0",
+  "project": "qwen2.5-7b-math-posttrain",
+  "published_checkpoints": {
+    "qfft_r1": {
+      "huggingface_repo": "XDE10/Qwen2.5-7B-Math-QFFT-R1",
+      "huggingface_revision": "2afcc6360893fd8955aa15c61145f7f391c64a85",
+      "init_model": "Qwen/Qwen2.5-7B-Instruct",
+      "init_model_revision": "a09a35458c702b33eeacc393d103063234e8bc28",
+      "historical_run_name": "qfft_r1_16k_b8_restart_v93",
+      "historical_code_commit": "85f98e3",
+      "historical_config": "experiments/qfft_v93/configs/train/qfft_r1_16k_b8_restart.json (at commit 85f98e3)",
+      "steps": 750,
+      "exported": "2026-11-13T05:46:20+08:00",
+      "training_input": {
+        "rows": 1000,
+        "description": "Decontaminated s1K-1.1 R1 traces with 4 MATH-500 duplicates replaced (3 exact in v57 + 1 near-duplicate s1k11/row/0918 in v93); original JSONL is not redistributed in git.",
+        "registered_data_sha256": "047df3c8a897ccdfb3f6c632e2aba172f52ee4438eaee61c65e1e23e93c5a4d9",
+        "registered_weight_sha256": "70b028056a6b3b407678c15e59db33b07916c4f8a4b467b503a0792a39c55778",
+        "identity_file_sha256": "6d2dc17054512f956fa6bbbc7184e246d016ea5f22dd3c725aaf1219d6f61e1a",
+        "verification_note": "Registered SHA-256 values verified from archived training identity metadata (`p1_model_identity.json` / `run_identity.json`); raw 1,000-row JSONL and weight blob were not re-hashed from disk in this closure pass."
+      }
+    },
+    "mmr50_lora": {
+      "huggingface_repo": "XDE10/Qwen2.5-7B-Math-QFFT-R1-MMR50-LoRA",
+      "huggingface_revision": "ec6c8a52e07e1d8f479a415301707b65ed60ff17",
+      "base_model": "XDE10/Qwen2.5-7B-Math-QFFT-R1@2afcc6360893fd8955aa15c61145f7f391c64a85",
+      "historical_run_name": "grpo_qfft_r1_mmr_dr50_v93",
+      "historical_code_commit": "85f98e3",
+      "historical_config": "experiments/qfft_v93/configs/grpo/grpo_qfft_r1_mmr_dr50.json (at commit 85f98e3)",
+      "historical_approval_manifest": "experiments/qfft_v93/configs/grpo/mmr_openr1_approval.json (at commit 85f98e3)",
+      "steps": 50,
+      "schedule_note": "50 optimizer steps under a 500-step cosine_with_min_lr schedule with warmup_steps=50 (entire 50-step run sits inside the warmup ramp).",
+      "training_input": {
+        "rows": 400,
+        "description": "Frozen seed-2025 draw of 400 decontaminated prompts from Elliott/Openr1-Math-46k-8192 with 5 manually repaired prompts and 1 replacement in original order.",
+        "registered_data_sha256": "52914cf8106fbcd009e1e8fec11e8e0b8785cd21ab85aff4c5ead3208af9a89e",
+        "verification_note": "Registered SHA-256 verified from committed `mmr_openr1_approval.json` at commit `85f98e3`; original 400-row JSONL is not redistributed in git."
+      }
+    }
+  },
+  "historical_reference_runs": {
+    "dapo_30_pilot": {
+      "historical_run_name": "grpo_qfft_r1_16k_continue30_v93_merged",
+      "pool": "1,551 decontaminated prompts (918 medium + 633 E0 hard)",
+      "vllm_importance_sampling_mode": "sequence_mask",
+      "difference_from_public_example": "Current `configs/grpo/dapo_16k.json` is a clean public example using the generic 400-row `rl_pool.jsonl` and updated `token_mask` mode; it does not replay the historical 30-step `sequence_mask` pilot."
+    }
+  },
+  "clean_public_recipes": {
+    "sft_qfft": {
+      "command": "math-posttrain prepare-data --sft && bash scripts/run_train_qfft.sh",
+      "source": "simplescaling/s1K-1.1@96c411f1fe4c49d20f0e2a1565f61e1a28b0b84d",
+      "rows": 996,
+      "difference_from_published": "Drops the 4 MATH-500 duplicates in `configs/decontam_review.json` (`s1k11/row/0068`, `0104`, `0157`, `0918`) without legacy v57/v93 replacement top-ups (996 clean rows vs 1,000 rows in historical `R1 QFFT-750`)."
+    },
+    "rl_pool": {
+      "command": "math-posttrain prepare-data --rl --rl-limit 400 --seed 2025",
+      "source": "Elliott/Openr1-Math-46k-8192@bd025079093aec0409f535a5b2cae1c28019d917 (split=train)",
+      "rows": 400,
+      "difference_from_published": "Deterministic pinned-revision stream with batch-size-invariant prefix decontamination and `rl_pool.manifest.json`; does not apply the 5 manual repairs and 1 replacement from historical `mmr_openr1_approval.json`."
+    }
+  },
+  "grading_and_recovery_notes": {
+    "historical_eval_grader": "v93-final-segment-last-box/math-verify-0.9.0 (and -timeout-status)",
+    "current_repo_grader": "final-segment-last-box/math-verify-0.9.0-r2",
+    "policy_summary": "Extracts text after the last `<|im_start|>answer` or `</think>` (falling back to full text for plain Instruct models without either tag); grades the last `\\boxed{}` first, tries comma-joined distinct boxes for multi-answer questions (`how='multi_box'` in r2), and falls back to Math-Verify tail extraction (`no_box_fallback`) when no box exists.",
+    "historical_timeout_recovery_candidate": {
+      "source": "experiments/qfft_v93/configs/grpo/r1_mmr_dr150_scoring_recovery.json (at commit 85f98e3)",
+      "target": "qfft_r1_16k_b8_restart_v93 / aime25 / aime25/25 draw 10",
+      "trigger": "comparison_timeout",
+      "original_text_sha256": "70c4ef04c26d84d64bf1119ab3b7e1151a3326b18b44a0ae1878404001e58bcb",
+      "normalized_answer": "216112050",
+      "reference_answer": "113",
+      "effect": "Candidate comparison_timeout recovery mapping a wrong expression (216112050 != 113) to wrong; does not increase correct count. Formal `summary.json` records `grader_failure_rate = 0.0` across all 8 primary models."
+    }
+  },
+  "evidence_tiers": {
+    "tier_a_in_repo_recomputable": {
+      "ledger_file": "results/per_problem_ledger.json",
+      "verify_command": "math-posttrain verify-results",
+      "scope_note": "Strictly covers per-benchmark mean@n, Comp100, and the 11 formal per-problem paired bootstrap CIs recomputed directly from integer per-problem correct counts and sample counts.",
+      "coverage": [
+        "All 8 primary models (base, qfft_official, sft_repro, qwen_math, flash_qfft, qfft_r1, dapo30[3 comp], mmr50) mean@n and Comp100",
+        "Intermediate MMR runs (mmr80, mmr100 across all 5 benchmarks; mmr250 across 4 completed benchmarks: aime25, amc23, math500, gsm8k)",
+        "All 11 formal per-problem paired bootstrap CIs (including R1 QFFT-750 vs base +7.56 pp [+3.88, +11.44], vs qfft_official -1.94 pp [-4.06, +0.06], vs Flash +14.31 pp [+9.94, +18.88], MMR-50 vs R1 +0.88 pp [-1.38, +3.31] Comp100 and +0.99 pp [0.00, +1.97] GSM8K)"
+      ]
+    },
+    "tier_b_historical_archive_records": {
+      "description": "Historical archived aggregates and diagnostic statistics retained from experimental summary files; raw per-draw generations, per-problem level tags, token lengths, and per-draw predictions are not bundled in this repository and are NOT independently recomputed by `math-posttrain verify-results`.",
+      "coverage": [
+        "Per-model output token lengths, truncation rates, maj@16, and MATH-500 Level 1-5 stratified aggregates (recorded in archived summary.json files; not recomputed from raw per-draw text by verify-results)",
+        "2026 59-problem independent holdout IS-mask comparison (sequence_mask vs token_mask accuracy & token length CIs)",
+        "DEV249 development trajectory (original frozen scoring protocol: 81.93% -> 84.54% -> 81.93%; distinct from later relaxed CPU recovery audit)",
+        "768-rollout offline advantage replay (steps 243-250 & 293-300) and step 1-311 telemetry summary (KL 0.0022-0.0031, entropy 0.203-0.217)",
+        "MMR-250 incomplete AIME24 run (stopped early at 56/480 draws; full Comp100 incomplete)"
+      ]
+    }
+  },
+  "closure_status": {
+    "retired_stretch_goal": "An earlier internal RL stretch goal (+2 pp over R1 QFFT-750 on all 5 formal benchmarks) was not met and was retired prior to project closure.",
+    "ci_and_verification_scope": "Repository CI verifies CPU unit tests, offline FakeEngine evaluation/scoring E2E, and Tier-A ledger recomputation. Historical single-GPU training and checkpoint resumes ran on Linux RTX PRO 6000 during experimentation; GPU resume-equivalence benchmarks and single-variable RL ablations are deferred to future work."
+  }
+}

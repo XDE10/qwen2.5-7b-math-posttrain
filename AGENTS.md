@@ -14,7 +14,7 @@ Operational guide for autonomous AI coding and deployment agents working in `qwe
 
 | Path | Role |
 |---|---|
-| `src/math_posttrain/cli.py` | Unified CLI dispatcher (`doctor`, `prepare-data`, `infer`, `train-sft`, `train-grpo`, `merge-lora`, `generate`, `score`) |
+| `src/math_posttrain/cli.py` | Unified CLI dispatcher (`doctor`, `prepare-data`, `infer`, `train-sft`, `train-grpo`, `merge-lora`, `generate`, `score`, `verify-results`) |
 | `src/math_posttrain/common.py` | Portable workspace resolution (`workspace()`), atomic JSON/JSONL IO, hashing, config loader |
 | `src/math_posttrain/models.py` | Model/tokenizer resolver accepting local dir, `run:<name>`, alias in `configs/eval.json`, or HF `owner/repo` |
 | `src/math_posttrain/formats.py` | Frozen Qwen2.5 prompt template & SFT/QFFT encoding invariants |
@@ -25,8 +25,9 @@ Operational guide for autonomous AI coding and deployment agents working in `qwe
 | `src/math_posttrain/mmr_grpo.py` | MMR-DR-GRPO trainer, CPU ONNX Jina embeddings, Algorithm 1 reweighting, cosine reward |
 | `src/math_posttrain/merge_lora.py` | Merges LoRA adapter into base weights and saves bf16 safetensors |
 | `src/math_posttrain/generate.py` | Resumable 32K vLLM evaluation generation + zero-GPU `FakeEngine` |
-| `src/math_posttrain/grading.py` | Process-isolated `Math-Verify 0.9.0` final-segment last-`\boxed{}` grader |
-| `src/math_posttrain/score.py` | CPU scoring, majority clustering, and per-problem paired bootstrap CIs |
+| `src/math_posttrain/grading.py` | Process-isolated `Math-Verify 0.9.0` grader (final segment or full plain-Instruct text; last `\boxed{}`, `multi_box`, `no_box_fallback`) |
+| `src/math_posttrain/score.py` | CPU scoring with content-bound cache, `status_counts`/`how_counts`, majority clustering, and per-problem paired bootstrap CIs |
+| `src/math_posttrain/verify_results.py` | Zero-GPU Tier-A ledger integrity & paired bootstrap recomputation verifier (`results/per_problem_ledger.json`) |
 | `src/math_posttrain/metrics.py` | `mean@n`, unbiased `pass@k`, `maj@n`, bootstrap CI, budget curves |
 | `src/math_posttrain/infer.py` | One-shot / interactive inference CLI against published HF weights |
 | `configs/` | `eval.json`, `deepspeed_zero2.json`, `decontam_review.json`, `train/*.json`, `grpo/*.json` |
@@ -55,6 +56,7 @@ Run these zero-GPU checks immediately after installation and before committing a
 
 ```bash
 math-posttrain doctor
+math-posttrain verify-results
 pytest -v
 ```
 
@@ -146,6 +148,8 @@ Never hardcode machine-specific paths. All runtime locations resolve through `ma
 3. **Preserve encoding & grading invariants**:
    - `formats.encode_qfft` must supervise all response tokens with no prompt markup and no `<|im_end|>`.
    - `formats.encode_sft` must mask prompt tokens with `-100` and append `<|im_end|>`.
-   - `grading.py` must grade only the final segment after the last `<|im_start|>answer` / `</think>` and must never silently convert grader timeouts/errors into `wrong`.
+   - `grading.py` must grade the final segment after the last `<|im_start|>answer` / `</think>` (falling back to full text for plain Instruct outputs without either tag; checking last `\boxed{}`, comma-joined distinct boxes as `multi_box`, and tail extraction as `no_box_fallback`) and must never silently convert grader timeouts/errors into `wrong` (`scripts/run_eval.sh` passes `--require-gradable`).
+   - `prepare_data.py` builds clean public recipes (996-row drop-only s1K-1.1 and pinned-revision OpenR1 RL pool with manifest), which are explicitly separated from historical published checkpoint inputs in `results/provenance.json`.
+   - Repository CI covers CPU unit tests, `verify-results`, and offline `FakeEngine` eval E2E on Linux; GPU resume-equivalence benchmarks and single-variable RL ablations are deferred to future work.
 4. **Export inference-ready checkpoints**: `train_sft.py` and `merge_lora.py` must set `model.config.use_cache = True` before saving; published LoRA `adapter_config.json` must never reference a local temporary directory in `base_model_name_or_path`.
 5. **Bilingual docs sync**: When changing CLI commands, configs, or results, update both `README.md` (English) and `README.zh-CN.md` (Chinese) together, then run `math-posttrain doctor` and `pytest -v`.

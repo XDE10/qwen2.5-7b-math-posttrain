@@ -7,25 +7,37 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from pathlib import Path
 
-from math_posttrain.common import log, now_iso, read_json, read_jsonl, workspace, write_json, write_jsonl
-from math_posttrain.grading import GRADER_VERSION, Grader
+from math_posttrain.common import (
+    log, now_iso, read_json, read_jsonl, sha256_file, sha256_text, workspace, write_json, write_jsonl,
+)
+from math_posttrain.grading import GRADER_VERSION, Grader, clean_reference
 from math_posttrain.metrics import bootstrap_ci, budget_curve, paired_bootstrap, reflection_count, summarize, tail_repetition
 
 COMPETITION = ('aime24', 'aime25', 'amc23')
+GRADABLE_STATUSES = ('correct', 'wrong', 'no_answer')
+REQUIRED_IDENTITY_KEYS = ('resolved_model', 'prompt_tokenizer', 'vllm_tokenizer', 'benchmark_sha256')
 
 
-def score_one(grader: Grader, out_dir: Path, rows: dict, *, rescore: bool = False,
-              require_gradable: bool = False) -> dict | None:
+def score_one(grader: Grader, out_dir: Path, rows: dict, *, benchmark_sha256: str | None = None,
+              rescore: bool = False, require_gradable: bool = False, strict: bool = False) -> dict | None:
     raw_path = out_dir / 'raw.jsonl'
     if not raw_path.exists():
         return None
     raw_rows = read_jsonl(raw_path)
     raw = {(r['sample_id'], r['draw']): r for r in raw_rows}
     id_path = out_dir / 'identity.json'
+    protocol: dict = {}
     if id_path.is_file():
-        protocol = read_json(id_path)['protocol']
+        protocol = read_json(id_path).get('protocol', {})
+        recorded_sha = protocol.get('benchmark_sha256')
+        if recorded_sha and benchmark_sha256 and recorded_sha != benchmark_sha256:
+            raise RuntimeError(
+                f'{out_dir}: benchmark sha256 mismatch '
+                f'(recorded {recorded_sha[:12]} != current {benchmark_sha256[:12]})'
+            )
         if protocol.get('limit'):
             rows = dict(list(rows.items())[:protocol['limit']])
         expected = {(sid, draw) for sid in rows for draw in range(protocol['n'])}
@@ -35,32 +47,84 @@ def score_one(grader: Grader, out_dir: Path, rows: dict, *, rescore: bool = Fals
                 f'{len(raw.keys() - expected)} unexpected, {len(raw_rows) - len(raw)} duplicates)'
             )
 
-    scored_path = out_dir / 'scored.jsonl'
-    previous = {}
-    if scored_path.exists() and not rescore:
-        previous = {
-            (r['sample_id'], r['draw']): r for r in read_jsonl(scored_path)
-            if r.get('grader') == GRADER_VERSION and r['status'] in ('correct', 'wrong', 'no_answer')
-        }
+    legacy_identity = (not id_path.is_file()) or any(k not in protocol for k in REQUIRED_IDENTITY_KEYS)
+    if legacy_identity:
+        log(f'WARNING: {out_dir}: legacy_identity (missing full model/tokenizer/benchmark identity fields)')
 
-    todo = [k for k in raw if k not in previous and k[0] in rows]
-    results = grader.grade_many([(raw[k]['text'], rows[k[0]]['answer']) for k in todo]) if todo else []
+    scored_path = out_dir / 'scored.jsonl'
+    cached: dict = {}
+    if scored_path.exists() and not rescore:
+        for row in read_jsonl(scored_path):
+            if (
+                row.get('grader') == GRADER_VERSION
+                and bool(row.get('strict', False)) == bool(strict)
+                and row.get('status') in GRADABLE_STATUSES
+                and row.get('text_sha256')
+                and 'reference_clean' in row
+            ):
+                cached[(row['sample_id'], row['draw'])] = row
+
+    reusable: dict = {}
+    todo: list = []
+    meta_by_key: dict = {}
+    for key in sorted(raw):
+        if key[0] not in rows:
+            continue
+        r = raw[key]
+        text_sha = sha256_text(r['text'])
+        ref_clean = clean_reference(rows[key[0]].get('answer'))
+        meta_by_key[key] = (text_sha, ref_clean)
+        prev = cached.get(key)
+        if prev and prev.get('text_sha256') == text_sha and prev.get('reference_clean') == ref_clean:
+            reusable[key] = {
+                'sample_id': key[0], 'draw': key[1], 'status': prev['status'],
+                'correct': prev['status'] == 'correct', 'pred': prev.get('pred'), 'how': prev.get('how'),
+                'tokens': r['tokens'], 'finish_reason': r['finish_reason'],
+                'tail_repetition': tail_repetition(r['text']), 'reflections': reflection_count(r['text']),
+                'grader': GRADER_VERSION, 'strict': bool(strict),
+                'text_sha256': text_sha, 'reference_clean': ref_clean,
+            }
+        else:
+            todo.append(key)
+
+    results = grader.grade_many([(raw[k]['text'], rows[k[0]].get('answer')) for k in todo], strict=strict) if todo else []
     for key, grade in zip(todo, results):
         r = raw[key]
-        previous[key] = {
+        text_sha, ref_clean = meta_by_key[key]
+        reusable[key] = {
             'sample_id': key[0], 'draw': key[1], 'status': grade['status'],
             'correct': grade['status'] == 'correct', 'pred': grade.get('pred'), 'how': grade.get('how'),
             'tokens': r['tokens'], 'finish_reason': r['finish_reason'],
             'tail_repetition': tail_repetition(r['text']), 'reflections': reflection_count(r['text']),
-            'grader': GRADER_VERSION,
+            'grader': GRADER_VERSION, 'strict': bool(strict),
+            'text_sha256': text_sha, 'reference_clean': ref_clean,
         }
 
-    records = [previous[key] for key in sorted(raw) if key in previous and key[0] in rows]
+    records = [reusable[key] for key in sorted(reusable)]
     write_jsonl(scored_path, records)
+
+    status_counts = dict(sorted(Counter(r['status'] for r in records).items()))
+    how_counts = dict(sorted(Counter(r.get('how') or 'none' for r in records).items()))
+    summary_path = out_dir / 'summary.json'
+    failure_path = out_dir / 'score_failure.json'
     if require_gradable:
-        failures = sum(row['status'] not in ('correct', 'wrong', 'no_answer') for row in records)
-        if failures:
-            raise RuntimeError(f'{out_dir}: {failures} unscorable generations')
+        ungradable = [row for row in records if row['status'] not in GRADABLE_STATUSES]
+        if ungradable:
+            summary_path.unlink(missing_ok=True)
+            write_json(failure_path, {
+                'failed': now_iso(),
+                'grader': GRADER_VERSION,
+                'strict': bool(strict),
+                'ungradable_count': len(ungradable),
+                'status_counts': status_counts,
+                'how_counts': how_counts,
+                'sample_failures': [
+                    {'sample_id': r['sample_id'], 'draw': r['draw'], 'status': r['status'], 'how': r.get('how')}
+                    for r in ungradable[:20]
+                ],
+            })
+            raise RuntimeError(f'{out_dir}: {len(ungradable)} unscorable generations (status_counts={status_counts})')
+    failure_path.unlink(missing_ok=True)
 
     by_problem = {}
     for r in records:
@@ -73,8 +137,18 @@ def score_one(grader: Grader, out_dir: Path, rows: dict, *, rescore: bool = Fals
 
     summary = summarize(records, rows, majority or None)
     summary['budget_curve_no_forcing'] = budget_curve(records)
-    summary.update(grader=GRADER_VERSION, scored=now_iso(), benchmark_problems=len(rows))
-    write_json(out_dir / 'summary.json', summary)
+    summary.update(
+        grader=GRADER_VERSION,
+        strict=bool(strict),
+        scored=now_iso(),
+        benchmark_problems=len(rows),
+        benchmark_sha256=protocol.get('benchmark_sha256') or benchmark_sha256,
+        max_model_len=protocol.get('max_model_len'),
+        legacy_identity=legacy_identity,
+        status_counts=status_counts,
+        how_counts=how_counts,
+    )
+    write_json(summary_path, summary)
     return summary
 
 
@@ -98,7 +172,9 @@ def fmt(summary) -> str:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False,
+    )
     p.add_argument('--evals-root', help='Evaluation output root (default: outputs/evals)')
     p.add_argument('--report-dir', help='Directory for results.md / results.json (default: evals-root)')
     p.add_argument('--bench-dir', help='Benchmark JSONL directory (default: data/benchmarks)')
@@ -108,6 +184,7 @@ def main() -> None:
     p.add_argument('--per-problem', action='store_true', help='Export per-problem scores for --compare')
     p.add_argument('--rescore', action='store_true')
     p.add_argument('--require-gradable', action='store_true')
+    p.add_argument('--strict', action='store_true', help='Require explicit answer tag and \\boxed{} in final segment')
     p.add_argument('--workers', type=int)
     a = p.parse_args()
     if a.per_problem and not a.compare:
@@ -130,6 +207,7 @@ def main() -> None:
         paths = [path for path in paths if path.stem in names]
 
     benchmarks = {path.stem: {r['sample_id']: r for r in read_jsonl(path)} for path in paths}
+    bench_hashes = {path.stem: sha256_file(path) for path in paths}
     order = list(benchmarks)
     tags = a.tags.split(',') if a.tags else sorted(p.name for p in evals.iterdir() if p.is_dir())
 
@@ -139,27 +217,75 @@ def main() -> None:
             table[tag] = {}
             for name, rows in benchmarks.items():
                 summary = score_one(
-                    grader, evals / tag / name, rows, rescore=a.rescore, require_gradable=a.require_gradable,
+                    grader, evals / tag / name, rows,
+                    benchmark_sha256=bench_hashes[name],
+                    rescore=a.rescore, require_gradable=a.require_gradable, strict=a.strict,
                 )
-                if summary:
-                    table[tag][name] = summary
-                    log(f"{tag}/{name}: mean@n={summary['mean_at_n']:.3f} tokens={summary['mean_tokens']:.0f} "
-                        f"trunc={summary['truncation_rate']:.3f}")
+                if summary is None:
+                    if a.require_gradable and (a.tags or a.benchmarks):
+                        raise FileNotFoundError(
+                            f'{evals / tag / name / "raw.jsonl"}: missing expected generations under --require-gradable'
+                        )
+                    continue
+                table[tag][name] = summary
+                log(f"{tag}/{name}: mean@n={summary['mean_at_n']:.3f} tokens={summary['mean_tokens']:.0f} "
+                    f"trunc={summary['truncation_rate']:.3f}")
+
+    def _check_pair_protocol(left: str, right: str, bname: str, ls: dict, rs: dict) -> tuple[bool, list[str]]:
+        ln_map, rn_map = ls.get('per_problem_n'), rs.get('per_problem_n')
+        if ln_map is not None and rn_map is not None:
+            if ln_map != rn_map:
+                raise RuntimeError(
+                    f'Paired comparison {left}:{right} on {bname} mismatched per-problem sample counts'
+                )
+        elif ls.get('samples_per_problem') != rs.get('samples_per_problem'):
+            raise RuntimeError(
+                f'Paired comparison {left}:{right} on {bname} mismatched samples_per_problem: '
+                f'{ls.get("samples_per_problem")} vs {rs.get("samples_per_problem")}'
+            )
+        lsha, rsha = ls.get('benchmark_sha256'), rs.get('benchmark_sha256')
+        if lsha and rsha and lsha != rsha:
+            raise RuntimeError(
+                f'Paired comparison {left}:{right} on {bname} mismatched benchmark_sha256: '
+                f'{lsha[:12]} vs {rsha[:12]}'
+            )
+        notes = []
+        unverified = bool(ls.get('legacy_identity') or rs.get('legacy_identity'))
+        if unverified:
+            notes.append('legacy_identity: protocol unverified')
+        lml, rml = ls.get('max_model_len'), rs.get('max_model_len')
+        if lml is not None and rml is not None and lml != rml:
+            notes.append(f'max_model_len differs ({left}={lml}, {right}={rml})')
+        return unverified, notes
 
     comparisons, per_problem = [], []
     for pair in a.compare:
         left, right = pair.split(':')
         for name in order + (['competition'] if set(COMPETITION) <= benchmarks.keys() else []):
             if name == 'competition':
+                if not all(n in table.get(left, {}) and n in table.get(right, {}) for n in COMPETITION):
+                    continue
+                unverified, notes = False, []
+                for n in COMPETITION:
+                    u, ns = _check_pair_protocol(left, right, n, table[left][n], table[right][n])
+                    unverified = unverified or u
+                    for note in ns:
+                        if note not in notes:
+                            notes.append(note)
                 lp = {(n, sid): v for n in COMPETITION for sid, v in
-                      table.get(left, {}).get(n, {}).get('per_problem_acc', {}).items()}
+                      table[left][n].get('per_problem_acc', {}).items()}
                 rp = {(n, sid): v for n in COMPETITION for sid, v in
-                      table.get(right, {}).get(n, {}).get('per_problem_acc', {}).items()}
+                      table[right][n].get('per_problem_acc', {}).items()}
                 keys = sorted(lp) if lp.keys() == rp.keys() else []
                 la, ra = [lp[k] for k in keys], [rp[k] for k in keys]
             else:
-                lp = table.get(left, {}).get(name, {}).get('per_problem_acc', {})
-                rp = table.get(right, {}).get(name, {}).get('per_problem_acc', {})
+                ls = table.get(left, {}).get(name)
+                rs = table.get(right, {}).get(name)
+                if not ls or not rs:
+                    continue
+                unverified, notes = _check_pair_protocol(left, right, name, ls, rs)
+                lp = ls.get('per_problem_acc', {})
+                rp = rs.get('per_problem_acc', {})
                 common = sorted(lp) if lp.keys() == rp.keys() else []
                 la, ra = [lp[s] for s in common], [rp[s] for s in common]
                 if a.per_problem:
@@ -169,7 +295,12 @@ def main() -> None:
                         'diff_pp': (lp[sid] - rp[sid]) * 100,
                     } for sid in common)
             if la and len(la) == len(ra):
-                comparisons.append({'left': left, 'right': right, 'benchmark': name, **paired_bootstrap(la, ra)})
+                comparisons.append({
+                    'left': left, 'right': right, 'benchmark': name,
+                    'protocol_unverified': unverified,
+                    'protocol_notes': notes,
+                    **paired_bootstrap(la, ra),
+                })
 
     lines = [
         '# Evaluation Results (mean@n %, ±95% CI half-width / mean output tokens)', '',
@@ -183,16 +314,17 @@ def main() -> None:
         )
     if comparisons:
         lines += ['', '## Paired Comparisons (per-problem bootstrap)', '',
-                  '| A − B | benchmark | Δ (pp) | 95% CI | p |', '|---|---|---|---|---|']
+                  '| A − B | benchmark | Δ (pp) | 95% CI | p | notes |', '|---|---|---|---|---|---|']
         for c in comparisons:
+            note_str = '; '.join(c.get('protocol_notes') or []) or '–'
             lines.append(
                 f"| {c['left']} − {c['right']} | {c['benchmark']} | {c['diff'] * 100:+.1f} | "
-                f"[{c['ci95'][0] * 100:+.1f}, {c['ci95'][1] * 100:+.1f}] | {c['p_two_sided']:.3f} |"
+                f"[{c['ci95'][0] * 100:+.1f}, {c['ci95'][1] * 100:+.1f}] | {c['p_two_sided']:.3f} | {note_str} |"
             )
 
     report_dir.mkdir(parents=True, exist_ok=True)
     (report_dir / 'results.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
-    slim = {tag: {n: {k: v for k, v in s.items() if k != 'per_problem_acc'} for n, s in sm.items()}
+    slim = {tag: {n: {k: v for k, v in s.items() if k not in ('per_problem_acc', 'per_problem_n')} for n, s in sm.items()}
             for tag, sm in table.items()}
     write_json(report_dir / 'results.json', {
         'grader': GRADER_VERSION, 'updated': now_iso(), 'results': slim, 'comparisons': comparisons,

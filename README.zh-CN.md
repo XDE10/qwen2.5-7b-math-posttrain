@@ -19,27 +19,29 @@
 
 ---
 
-## 核心实测结果（统一 32K 原生口径，`mean@n`）
+## 核心实测结果（统一 32K 原生口径，`mean@n`，Tier-A 仓内可复算）
 
-所有模型采用完全一致的 prompt token、原生 32K RoPE（无 YaRN）、`temperature=0.6`、`top_p=0.95`、`Math-Verify 0.9.0` 最终段末框判分（无 LLM 复核；每模型 4,599 条：AIME24/25 各 ×16、AMC23 ×8、MATH-500 ×4、GSM8K ×1）。
+所有模型采用完全一致的 prompt token、原生 32K RoPE（无 YaRN；`qwen_math` 保持原生 4K）、`temperature=0.6`、`top_p=0.95`、逐题逐次固定种子与 `Math-Verify 0.9.0` 判分（截取最后一个 `<|im_start|>answer` 或 `</think>` 之后文本，纯 Instruct 底座无标签时退回全文；优先匹配最后一个 `\boxed{}`，多框多解尝试去重拼接，无框时启用尾段表达式回退；无 LLM 复核；每模型 4,599 条，全部 8 个主表模型 `grader_failure_rate = 0.0`）。下表全部主结果与配对置信区间均为 **Tier-A（仓内零 GPU 复算）**，可直接运行 `math-posttrain verify-results` 从 [`results/per_problem_ledger.json`](results/per_problem_ledger.json) 独立核验：
 
 | 模型 | AIME24 (×16) | AIME25 (×16) | AMC23 (×8) | **竞赛 100 题** | MATH-500 (×4) | GSM8K (×1) | 备注 |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `Qwen/Qwen2.5-7B-Instruct`（原始底座） | 11.25% | 7.71% | 50.94% | **26.06%** | 76.80% | 91.58% | 固定 revision `a09a354` |
-| `lwl-uestc/QFFT-S1-7B`（公开 QFFT 锚点） | 20.83% | 16.04% | 61.25% | **35.56%** | 81.10% | 92.27% | 同口径重测 |
-| `PJiNH/QFFT-repro-S1.1-SFT-7B`（公开 SFT） | 18.75% | 16.88% | 61.25% | **35.19%** | 81.70% | 92.34% | 输出长约 2×（GSM8K 2,191 tok） |
-| `Qwen/Qwen2.5-Math-7B-Instruct`（4K 原生） | 12.29% | 11.46% | 55.63% | **29.38%** | 83.40% | 95.30% | 数学专用参考 |
-| **自训 `R1 QFFT-750`（主线模型）** | **18.54%** | **14.79%** | **59.06%** | **33.63%** | **80.50%** | **91.43%** | **`+7.56 pp` `[+3.88, +11.44]`** |
-| **自训 `R1 + MMR-DR-GRPO 50 步`** | **18.75%** | **16.25%** | **60.00%** | **34.50%** | **80.35%** | **92.42%** | 比 QFFT `+0.88 pp` `[−1.38, +3.31]` |
+| `Qwen/Qwen2.5-7B-Instruct`（原始底座） | 11.25% | 7.71% | 50.94% | **26.06%** | 76.80% | 91.58% | 固定 revision `a09a354`（Tier-A） |
+| `lwl-uestc/QFFT-S1-7B`（公开 QFFT 锚点） | 20.83% | 16.04% | 61.25% | **35.56%** | 81.10% | 92.27% | 同口径重测（Tier-A） |
+| `PJiNH/QFFT-repro-S1.1-SFT-7B`（公开 SFT） | 18.75% | 16.88% | 61.25% | **35.19%** | 81.70% | 92.34% | 准确率 Tier-A；输出长约 2× / GSM8K 2,191 tok（Tier-B） |
+| `Qwen/Qwen2.5-Math-7B-Instruct`（4K 原生） | 12.29% | 11.46% | 55.63% | **29.38%** | 83.40% | 95.30% | 原生 4K 数学专用参考（Tier-A） |
+| **自训 `R1 QFFT-750`（主线模型）** | **18.54%** | **14.79%** | **59.06%** | **33.63%** | **80.50%** | **91.43%** | **`+7.56 pp` `[+3.88, +11.44]`（Tier-A）** |
+| **自训 `R1 + MMR-DR-GRPO 50 步`** | **18.75%** | **16.25%** | **60.00%** | **34.50%** | **80.35%** | **92.42%** | 比 QFFT `+0.88 pp` `[−1.38, +3.31]`（Tier-A） |
 
 ### 核心结论速览
-- **全参 QFFT 复现取得统计显著提升且保持高效推理**：仅用 1,000 条去污 DeepSeek-R1 长链轨迹做单卡全参 QFFT，竞赛 100 题由 `26.06% → 33.63%`（**`+7.56 pp`，95% CI `[+3.88, +11.44]`**），MATH-500 由 `76.80% → 80.50%`，同口径逼近官方 `QFFT-S1-7B`（差值 `−1.94 pp`，CI 跨零），同时保持简单题短推理（GSM8K 均值 476 token vs SFT 2,191 token）。
-- **RL 阶段诚实结论与根因诊断**：
-  - `MMR-50` 在全部 5 项上最均衡（竞赛 `34.50%`、GSM8K `92.42%`、AIME24/25 `maj@16` 分别提升 `+6.7 / +10.0 pp`），但相对 QFFT 的配对 95% CI 跨零，不宣称额外显著涨分；
-  - 将同卡 vLLM 重要性采样由 `sequence_mask` 改为 `token_mask` 后，2026 独立竞赛 59 题留出集精度持平（`+0.21 pp`），**平均输出显著缩短 16.8%（−1,743.5 token）**；
-  - 完整定位了长步 MMR-DR-GRPO（311 步）提分受阻根因：16K `dr_grpo` 固定分母稀释梯度 + 极小 LoRA LR `1e-6` + `beta=0.04` 使 KL 钉死在 `0.0022–0.0031`，叠加复合奖励导致全对组 145/181 条正确作答拿到负优势。
+- **全参 QFFT 取得统计显著提升且保持高长度效率**：基于历史 1,000 条去污 DeepSeek-R1 轨迹完成单卡全参 QFFT，竞赛 100 题由 `26.06% → 33.63%`（**`+7.56 pp`，95% CI `[+3.88, +11.44]`，`p < 0.001`，Tier-A**），MATH-500 由 `76.80% → 80.50%`（Tier-A）；相对官方 `QFFT-S1-7B` 差值为 `−1.94 pp`（95% CI `[−4.06, +0.06]`，区间跨零，Tier-A，不据此宣称等效）。在归档长度与分层汇总（Tier-B）中，跨数据集及 MATH-500 内部 Level 1–5 分层（Level 1 均值 `521` tok / 反思率 `7.6%`，Level 5 升至 `6,374` tok / `50.7%`；GSM8K `476` tok vs SFT `2,191` tok）均呈现“简单题短链、难题长思考”的长度效率特征。
+- **RL 阶段诚实结论与机制诊断**：
+  - `MMR-50`（位于 500 步调度前 50 步 warmup 窗口内）在全部 5 项上最均衡（竞赛 `34.50%`、GSM8K `92.42%`，Tier-A；归档 AIME24/25 `maj@16` 分别提升 `+6.7 / +10.0 pp`，Tier-B），但相对 QFFT 的配对 95% CI 跨零（`[−1.38, +3.31]`，Tier-A），不宣称额外显著涨分；
+  - 将同卡 vLLM 重要性采样由 `sequence_mask` 改为 `token_mask` 后，在 2026 独立竞赛 59 题留出集（Tier-B 历史归档）上准确率差为 `+0.21 pp`（95% CI `[−2.54, +2.97]`，仍容许小幅退化），同时**平均输出缩短点估计为 −16.8%（绝对差 −1,743.5 token，95% CI `[−2,681.6, −841.9]` token）**；
+  - 基于 311 步扩展遥测与离线重放（Tier-B 历史归档）提出 RL 停滞的机制诊断：16K `dr_grpo` 固定分母 + `1e-6` LoRA LR + `beta=0.04` 伴随 KL 钉在 `0.0022–0.0031`，叠加复合奖励在全对组中使 145/181 条正确作答获得负优势；各因素的独立因果权重留待后续单变量消融验证。
 
-详细评测对照与技术复盘见 [`results/eval_summary.md`](results/eval_summary.md) 与 [`docs/experiment_report.md`](docs/experiment_report.md)。
+> **历史发布权重与当前公开配方边界**：详见 [`results/provenance.json`](results/provenance.json)。Hugging Face 已发布权重（`qfft_r1`、`mmr50_lora`）使用历史冻结的 v93 输入训练（1,000 条去污补齐 s1K-1.1，归档登记 `data_sha256: 047df3c8...`；400 条审校 OpenR1 冻结集 `52914cf8...`，见 commit `85f98e3`）。当前仓库一键脚本保持纯公开极简配方：`prepare-data --sft` 产出 **996 条**纯去重 s1K-1.1、`prepare-data --rl` 从固定 revision `bd025079093a` 确定性构建 400 题池、`configs/grpo/dapo_16k.json` 为更新后的 `token_mask` 示例配置（区别于历史 30 步 `sequence_mask` 试点）。
+
+详细评测对照、溯源清单与技术复盘见 [`results/eval_summary.md`](results/eval_summary.md)、[`results/provenance.json`](results/provenance.json) 与 [`docs/experiment_report.md`](docs/experiment_report.md)。
 
 ---
 
@@ -56,6 +58,7 @@ cd qwen2.5-7b-math-posttrain
 
 pip install -e ".[dev,data]"
 math-posttrain doctor
+math-posttrain verify-results
 pytest -q
 ```
 
@@ -124,10 +127,15 @@ qwen2.5-7b-math-posttrain/
 ├── requirements/                  # 分阶段锁定依赖（train.txt, eval.txt, rl.txt）
 ├── scripts/                       # 一键评测与训练脚本（自动准备缺失数据）
 ├── src/math_posttrain/            # 核心源码
-├── results/eval_summary.md        # 完整评测汇总、统计检验与长度对照
-├── docs/experiment_report.md      # 技术复盘与 RL 深度根因诊断报告
+├── results/
+│   ├── eval_summary.md            # 完整评测汇总、统计检验、长度与难度分层对照
+│   ├── per_problem_ledger.json    # 轻量 Tier-A 逐题聚合账本（<100 KB，无原始生成文本）
+│   └── provenance.json            # 双轨权重溯源与 Tier A/B 可复算等级索引
+├── docs/experiment_report.md      # 技术复盘与 RL 机制诊断报告
 └── tests/                         # 覆盖核心链路与 MMR 算法的高速单测
 ```
+
+> **验收与平台边界说明**：GitHub Actions CI 覆盖 Linux CPU 单测、Tier-A 账本复算（`math-posttrain verify-results`）与离线 `FakeEngine` 一键评测闭环；历史单卡训练与续跑执行于实验期 Linux RTX PRO 6000 环境，GPU 恢复等价性基准测试与单变量 RL 消融归入后续工作。Windows 平台下 `MmrReward` 为进程内运行并禁用 `signal.alarm` 超时（无外层 worker 超时），而正式评测 `grading.Grader` 跨平台具备外层子进程硬超时。
 
 ### 可选环境变量
 

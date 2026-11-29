@@ -101,6 +101,13 @@ def main() -> None:
     ws = workspace()
     run_name = cfg['run_name']
     out_dir = Path(a.out) if a.out else ws.runs / run_name
+    resume_ckpt = None
+    if a.resume:
+        resume_ckpt = latest_checkpoint(out_dir)
+        if resume_ckpt is None:
+            raise FileNotFoundError(
+                f'--resume requested, but no checkpoint-* directory exists under {out_dir}'
+            )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     data_path = Path(a.data) if a.data else ws.data_dir / cfg['data']
@@ -159,7 +166,6 @@ def main() -> None:
         train_dataset=_Rows(),
         data_collator=Collator(tok.pad_token_id),
     )
-    resume_ckpt = latest_checkpoint(out_dir) if a.resume else None
     t0 = time.monotonic()
     result = trainer.train(resume_from_checkpoint=resume_ckpt)
 

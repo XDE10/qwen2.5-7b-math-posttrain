@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import importlib
+import shutil
+import subprocess
 import sys
 import types
 import pytest
 
-from math_posttrain import cli, decontam, formats, grading, metrics, models
-from math_posttrain.common import REQUIREMENTS_DIR, get_config_dir, load_config, read_json, write_jsonl
+from math_posttrain import cli, decontam, formats, grading, metrics, models, prepare_data, score
+from math_posttrain.common import (
+    REQUIREMENTS_DIR, ROOT, get_config_dir, load_config, read_json, read_jsonl, sha256_file, write_json, write_jsonl,
+)
 
 
 class _FakeTokenizer:
@@ -162,4 +166,381 @@ def test_end_to_end_fake_eval_and_score(tmp_path, monkeypatch):
     results = read_json(out_dir / 'evals' / 'results.json')
     assert results['results']['demo']['math500']['mean_at_n'] == 1.0
     assert results['results']['demo']['aime24']['mean_at_n'] == 0.5
+    assert 'status_counts' in results['results']['demo']['aime24']
+    assert 'how_counts' in results['results']['demo']['aime24']
     assert (out_dir / 'evals' / 'results.md').is_file()
+
+
+def test_select_clean_rl_pool_cross_batch_invariant_and_shortfall():
+    contaminated_q1 = (
+        'Find the sum of all positive integers n such that n squared plus 12n minus 2007 is a perfect square.'
+    )
+    contaminated_q2 = (
+        'Let triangle ABC have side lengths thirteen fourteen and fifteen and compute the area of its inscribed circle.'
+    )
+    benchmarks = {'math500': [('math500/0', contaminated_q1), ('math500/1', contaminated_q2)]}
+    stream = [
+        {'sample_id': 's/0', 'problem': contaminated_q1, 'answer': '1'},
+        {'sample_id': 's/1', 'problem': '', 'answer': '2'},
+        {'sample_id': 's/2', 'problem': 'Compute the integer value of three plus four plus five.', 'answer': '12'},
+        {'sample_id': 's/3', 'problem': 'Compute the integer value of three plus four plus five.', 'answer': '12'},
+        {'sample_id': 's/4', 'problem': contaminated_q2, 'answer': '1'},
+        {'sample_id': 's/5', 'problem': 'Evaluate the product of seven and eleven minus three.', 'answer': '74'},
+        {'sample_id': 's/6', 'problem': 'Determine the remainder when nineteen is divided by five.', 'answer': '4'},
+        {'sample_id': 's/7', 'problem': 'Find the greatest common divisor of thirty six and forty eight.', 'answer': '12'},
+    ]
+    rows_b2, stats_b2 = prepare_data.select_clean_rl_pool(stream, benchmarks, limit=3, batch_size=2)
+    rows_b7, stats_b7 = prepare_data.select_clean_rl_pool(stream, benchmarks, limit=3, batch_size=7)
+
+    assert [r['sample_id'] for r in rows_b2] == ['s/2', 's/5', 's/6']
+    assert rows_b2 == rows_b7
+    assert stats_b2 == stats_b7
+    assert stats_b2['dropped_contaminated'] == 2
+    assert stats_b2['deduped_in_pool'] == 1
+    assert stats_b2['skipped_empty'] == 1
+    assert stats_b2['scanned_candidates'] == 5
+
+    with pytest.raises(RuntimeError, match='shortfall'):
+        prepare_data.select_clean_rl_pool(stream, benchmarks, limit=5, batch_size=2)
+
+
+def test_multi_box_how_pred_and_majority_clustering(tmp_path):
+    pytest.importorskip('math_verify')
+    res = grading.grade_text(formats.ANSWER_SEP + r'The roots are \boxed{4} and \boxed{5}.', '4, 5')
+    assert res['status'] == 'correct'
+    assert res['how'] == 'multi_box'
+    assert res['pred'] == '4, 5'
+
+    out_dir = tmp_path / 'eval_multi'
+    raw_rows = [
+        {'sample_id': 'p/0', 'draw': 0, 'text': formats.ANSWER_SEP + r'\boxed{4} and \boxed{5}', 'tokens': 20, 'finish_reason': 'stop'},
+        {'sample_id': 'p/0', 'draw': 1, 'text': formats.ANSWER_SEP + r'\boxed{4} and \boxed{5}', 'tokens': 22, 'finish_reason': 'stop'},
+        {'sample_id': 'p/0', 'draw': 2, 'text': formats.ANSWER_SEP + r'\boxed{9}', 'tokens': 18, 'finish_reason': 'stop'},
+    ]
+    write_jsonl(out_dir / 'raw.jsonl', raw_rows)
+    rows = {'p/0': {'sample_id': 'p/0', 'problem': 'Find roots', 'answer': '4, 5'}}
+    with grading.Grader(workers=1) as grader:
+        summary = score.score_one(grader, out_dir, rows, require_gradable=True)
+    assert summary['maj_at_n'] == 1.0
+    assert summary['how_counts']['multi_box'] == 2
+    assert summary['status_counts']['correct'] == 2
+    assert summary['status_counts']['wrong'] == 1
+
+
+def test_score_benchmark_hash_mismatch_and_cache_invalidation(tmp_path):
+    pytest.importorskip('math_verify')
+    # Layer 1: formal identity with benchmark_sha256 rejects modified benchmark file
+    bench_path = tmp_path / 'math500.jsonl'
+    write_jsonl(bench_path, [{'sample_id': 'm/0', 'problem': '2+2', 'answer': '4'}])
+    orig_sha = sha256_file(bench_path)
+    out_dir = tmp_path / 'formal'
+    write_json(out_dir / 'identity.json', {
+        'protocol': {
+            'model': 'base',
+            'resolved_model': {'engine': 'fake', 'spec': 'base'},
+            'prompt_tokenizer': {'engine': 'fake'},
+            'vllm_tokenizer': {'engine': 'fake'},
+            'benchmark': 'math500',
+            'benchmark_sha256': orig_sha,
+            'n': 1,
+            'limit': None,
+        },
+    })
+    write_jsonl(out_dir / 'raw.jsonl', [
+        {'sample_id': 'm/0', 'draw': 0, 'text': formats.ANSWER_SEP + r'\boxed{4}', 'tokens': 10, 'finish_reason': 'stop'},
+    ])
+    with grading.Grader(workers=1) as grader:
+        s1 = score.score_one(grader, out_dir, {'m/0': {'sample_id': 'm/0', 'answer': '4'}}, benchmark_sha256=orig_sha)
+        assert s1['mean_at_n'] == 1.0
+        assert s1['legacy_identity'] is False
+
+        write_jsonl(bench_path, [{'sample_id': 'm/0', 'problem': '2+2', 'answer': '5'}])
+        new_sha = sha256_file(bench_path)
+        with pytest.raises(RuntimeError, match='benchmark sha256 mismatch'):
+            score.score_one(grader, out_dir, {'m/0': {'sample_id': 'm/0', 'answer': '5'}}, benchmark_sha256=new_sha)
+
+    # Layer 2: legacy directory without benchmark_sha256 invalidates cache when reference or raw text changes
+    legacy_dir = tmp_path / 'legacy'
+    write_jsonl(legacy_dir / 'raw.jsonl', [
+        {'sample_id': 'm/0', 'draw': 0, 'text': formats.ANSWER_SEP + r'\boxed{4}', 'tokens': 10, 'finish_reason': 'stop'},
+    ])
+    with grading.Grader(workers=1) as grader:
+        l1 = score.score_one(grader, legacy_dir, {'m/0': {'sample_id': 'm/0', 'answer': '4'}})
+        assert l1['mean_at_n'] == 1.0
+        assert l1['legacy_identity'] is True
+
+        # Reference changed 4 -> 5 without --rescore must re-grade and yield 0.0
+        l2 = score.score_one(grader, legacy_dir, {'m/0': {'sample_id': 'm/0', 'answer': '5'}})
+        assert l2['mean_at_n'] == 0.0
+
+        # Raw metadata change with same text must refresh tokens & finish_reason even on cache hit
+        write_jsonl(legacy_dir / 'raw.jsonl', [
+            {'sample_id': 'm/0', 'draw': 0, 'text': formats.ANSWER_SEP + r'\boxed{4}', 'tokens': 99, 'finish_reason': 'length'},
+        ])
+        l3 = score.score_one(grader, legacy_dir, {'m/0': {'sample_id': 'm/0', 'answer': '5'}})
+        assert l3['mean_tokens'] == 99
+        assert l3['truncation_rate'] == 1.0
+
+
+def test_require_gradable_rejects_ungradable_and_clears_stale_summary(tmp_path):
+    class _StubGrader:
+        def __init__(self, status: str):
+            self.status = status
+
+        def grade_many(self, items, strict=False):
+            return [{'status': self.status, 'how': self.status} for _ in items]
+
+        def majority_cluster(self, preds):
+            return []
+
+    out_dir = tmp_path / 'strict_fail'
+    write_jsonl(out_dir / 'raw.jsonl', [
+        {'sample_id': 'p/0', 'draw': 0, 'text': formats.ANSWER_SEP + r'\boxed{4}', 'tokens': 12, 'finish_reason': 'stop'},
+    ])
+    rows = {'p/0': {'sample_id': 'p/0', 'answer': '4'}}
+
+    # Seed a stale passing summary first
+    write_json(out_dir / 'summary.json', {'mean_at_n': 1.0})
+
+    for bad_status in ('timeout', 'error', 'no_reference', 'ref_unparsed'):
+        write_json(out_dir / 'summary.json', {'mean_at_n': 1.0})
+        with pytest.raises(RuntimeError, match='unscorable'):
+            score.score_one(_StubGrader(bad_status), out_dir, rows, rescore=True, require_gradable=True)
+        assert not (out_dir / 'summary.json').exists()
+        assert (out_dir / 'scored.jsonl').is_file()
+        failure = read_json(out_dir / 'score_failure.json')
+        assert failure['status_counts'][bad_status] == 1
+
+    # Legitimate no_answer is gradable and succeeds
+    ok = score.score_one(_StubGrader('no_answer'), out_dir, rows, rescore=True, require_gradable=True)
+    assert ok['status_counts']['no_answer'] == 1
+    assert not (out_dir / 'score_failure.json').exists()
+
+
+def test_generate_rejects_resuming_into_legacy_identity_raw(tmp_path, monkeypatch):
+    bench_dir = tmp_path / 'bench'
+    evals_root = tmp_path / 'evals'
+    write_jsonl(bench_dir / 'math500.jsonl', [{'sample_id': 'm/0', 'problem': '2+2', 'answer': '4'}])
+    out_dir = evals_root / 'old_tag' / 'math500'
+    write_json(out_dir / 'identity.json', {'protocol': {'model': 'base', 'benchmark': 'math500', 'n': 1}})
+    write_jsonl(out_dir / 'raw.jsonl', [{'sample_id': 'm/0', 'draw': 0, 'text': 'old', 'tokens': 5, 'finish_reason': 'stop'}])
+
+    with pytest.raises(RuntimeError, match='legacy identity'):
+        cli.main([
+            'generate', '--model', 'base', '--tag', 'old_tag', '--suite', 'smoke',
+            '--benchmarks', 'math500', '--bench-dir', str(bench_dir), '--evals-root', str(evals_root),
+            '--engine', 'fake',
+        ])
+
+
+def test_run_eval_sh_aligns_custom_dirs_and_rejects_conflicting_flags(tmp_path):
+    pytest.importorskip('math_verify')
+    bash = shutil.which('bash')
+    if not bash:
+        pytest.skip('bash not available')
+
+    bench_dir = tmp_path / 'custom_bench'
+    evals_root = tmp_path / 'custom_evals'
+    write_jsonl(bench_dir / 'math500.jsonl', [{'sample_id': 'math500/00', 'problem': '2+2', 'answer': '4', 'level': 1}])
+    write_jsonl(bench_dir / 'aime24.jsonl', [{'sample_id': 'aime24/00', 'problem': '3*7', 'answer': '21'}])
+
+    env = dict(**__import__('os').environ, PYTHON=sys.executable)
+    res = subprocess.run(
+        [
+            bash, str(ROOT / 'scripts' / 'run_eval.sh'), 'base', 'aligned_tag', 'smoke',
+            '--engine', 'fake', '--bench-dir', str(bench_dir), '--evals-root', str(evals_root),
+            '--benchmarks', 'math500',
+        ],
+        cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert res.returncode == 0, res.stderr + '\n' + res.stdout
+    results = read_json(evals_root / 'results.json')
+    assert list(results['results']['aligned_tag'].keys()) == ['math500']
+    assert results['results']['aligned_tag']['math500']['mean_at_n'] == 1.0
+
+    # Conflicting / duplicate flags rejected
+    bad = subprocess.run(
+        [
+            bash, str(ROOT / 'scripts' / 'run_eval.sh'), 'base', 'aligned_tag', 'smoke',
+            '--engine', 'fake', '--tag', 'other_tag',
+        ],
+        cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert bad.returncode != 0
+
+
+def test_verify_results_ledger_passes_and_rejects_tampering():
+    import copy
+    from math_posttrain import verify_results
+
+    ledger = read_json(verify_results.DEFAULT_LEDGER)
+    res = verify_results.verify_ledger(ledger)
+    assert abs(res['models']['qfft_r1']['competition'] - 0.33625) < 1e-4
+    assert abs(res['models']['base']['competition'] - 0.260625) < 1e-4
+    assert len(res['comparisons']) == 11
+
+    # Missing problem
+    bad_missing = copy.deepcopy(ledger)
+    bad_missing['models']['base']['benchmarks']['aime24']['correct_counts'].pop()
+    with pytest.raises(ValueError, match='correct_counts length'):
+        verify_results.verify_ledger(bad_missing)
+
+    # Duplicate sample_id
+    bad_dup = copy.deepcopy(ledger)
+    bad_dup['benchmarks']['aime24']['sample_ids'][1] = bad_dup['benchmarks']['aime24']['sample_ids'][0]
+    with pytest.raises(ValueError, match='duplicate sample_ids'):
+        verify_results.verify_ledger(bad_dup)
+
+    # Denominator mismatch
+    bad_denom = copy.deepcopy(ledger)
+    bad_denom['models']['base']['benchmarks']['aime24']['n'] = 8
+    with pytest.raises(ValueError, match='denominator mismatch'):
+        verify_results.verify_ledger(bad_denom)
+
+    # Metric drift
+    bad_drift = copy.deepcopy(ledger)
+    bad_drift['models']['qfft_r1']['benchmarks']['aime24']['mean_at_n'] = 0.99
+    with pytest.raises(ValueError, match='recomputed mean_at_n'):
+        verify_results.verify_ledger(bad_drift)
+
+    # Missing required model/benchmark coverage
+    bad_cov = copy.deepcopy(ledger)
+    del bad_cov['models']['base']['benchmarks']['math500']
+    with pytest.raises(ValueError, match='missing required benchmarks'):
+        verify_results.verify_ledger(bad_cov)
+
+    # Missing required paired comparisons
+    bad_pairs = copy.deepcopy(ledger)
+    bad_pairs['expected_comparisons'] = []
+    with pytest.raises(ValueError, match='missing required paired comparisons'):
+        verify_results.verify_ledger(bad_pairs)
+
+    # Tampered sample_id identity
+    bad_sid = copy.deepcopy(ledger)
+    bad_sid['benchmarks']['math500']['sample_ids'][0] = 'math500/test/99999'
+    with pytest.raises(ValueError, match='sample_ids sha256 mismatch'):
+        verify_results.verify_ledger(bad_sid)
+
+    # Non-finite metric ("nan")
+    bad_nan = copy.deepcopy(ledger)
+    bad_nan['models']['base']['benchmarks']['math500']['mean_at_n'] = 'nan'
+    with pytest.raises(ValueError, match='non-finite'):
+        verify_results.verify_ledger(bad_nan)
+
+    # Custom MATH_POSTTRAIN_CONFIG_DIR suite resolution in run_eval.sh
+    bash = shutil.which('bash')
+    if bash:
+        pytest.importorskip('math_verify')
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            tdp = __import__('pathlib').Path(td)
+            cfg_dir = tdp / 'configs'
+            eval_cfg = read_json(ROOT / 'configs' / 'eval.json')
+            eval_cfg['eval']['suites']['smoke'] = {'math500': {'n': 1, 'limit': 1, 'max_tokens': 2048}}
+            write_json(cfg_dir / 'eval.json', eval_cfg)
+            bdir = tdp / 'data' / 'benchmarks'
+            edir = tdp / 'outputs' / 'evals'
+            write_jsonl(bdir / 'math500.jsonl', [{'sample_id': 'math500/00', 'problem': '2+2', 'answer': '4', 'level': 1}])
+            env = dict(
+                **__import__('os').environ,
+                PYTHON=sys.executable,
+                MATH_POSTTRAIN_CONFIG_DIR=str(cfg_dir),
+                MATH_POSTTRAIN_DATA_DIR=str(tdp / 'data'),
+                MATH_POSTTRAIN_OUTPUT_DIR=str(tdp / 'outputs'),
+            )
+            r = subprocess.run(
+                [bash, str(ROOT / 'scripts' / 'run_eval.sh'), 'base', 'cfg_suite_tag', 'smoke', '--engine', 'fake'],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=120,
+            )
+            assert r.returncode == 0, r.stderr + '\n' + r.stdout
+            res_json = read_json(edir / 'results.json')
+            assert list(res_json['results']['cfg_suite_tag'].keys()) == ['math500']
+
+
+def test_model_identity_detects_same_size_weight_swap_and_hf_snapshot(tmp_path):
+    from math_posttrain import generate
+
+    snap_dir = tmp_path / 'hub' / 'models--owner--demo' / 'snapshots' / 'abcdef1234567890abcdef1234567890abcdef12'
+    snap_dir.mkdir(parents=True)
+    (snap_dir / 'config.json').write_text('{"arch":"qwen2"}\n', encoding='utf-8')
+    w = snap_dir / 'model.safetensors'
+    w.write_bytes(b'AAAA')
+    id1 = generate._describe_artifact('owner/demo', snap_dir, kind='model')
+    assert id1['resolved_revision'] == 'abcdef1234567890abcdef1234567890abcdef12'
+    assert id1['repo'] == 'owner/demo'
+
+    # Same filename and exact same byte size, different content -> must change fingerprint
+    w.write_bytes(b'BBBB')
+    id2 = generate._describe_artifact('owner/demo', snap_dir, kind='model')
+    assert id1['fingerprint']['weights_sha256'] != id2['fingerprint']['weights_sha256']
+
+
+def test_rl_pool_rejects_duplicate_source_sample_id():
+    contaminated_q = (
+        'Find the sum of all positive integers n such that n squared plus 12n minus 2007 is a perfect square.'
+    )
+    benchmarks = {'math500': [('math500/0', contaminated_q)]}
+    # Contaminated item followed by clean item with identical sample_id: both bs=1 and bs=2 must raise
+    stream_bad = [
+        {'sample_id': 'dup/0', 'problem': contaminated_q, 'answer': '1'},
+        {'sample_id': 'dup/0', 'problem': 'Compute the integer value of three plus four plus five.', 'answer': '12'},
+    ]
+    for bs in (1, 2):
+        with pytest.raises(ValueError, match='Duplicate source sample_id'):
+            prepare_data.select_clean_rl_pool(stream_bad, benchmarks, limit=1, batch_size=bs)
+
+    # Duplicate occurring strictly AFTER limit is already met must be ignored identically across batch sizes
+    stream_after = [
+        {'sample_id': 'dup/0', 'problem': 'Compute the integer value of three plus four plus five.', 'answer': '12'},
+        {'sample_id': 'dup/0', 'problem': contaminated_q, 'answer': '1'},
+    ]
+    r1, s1 = prepare_data.select_clean_rl_pool(stream_after, benchmarks, limit=1, batch_size=1)
+    r2, s2 = prepare_data.select_clean_rl_pool(stream_after, benchmarks, limit=1, batch_size=2)
+    assert r1 == r2 and s1 == s2 and len(r1) == 1
+
+
+def test_abbreviated_flags_missing_raw_and_per_problem_n_mismatch(tmp_path):
+    pytest.importorskip('math_verify')
+    bash = shutil.which('bash')
+    bench_dir = tmp_path / 'bench'
+    evals_root = tmp_path / 'evals'
+    write_jsonl(bench_dir / 'math500.jsonl', [
+        {'sample_id': 'm/0', 'problem': '2+2', 'answer': '4'},
+        {'sample_id': 'm/1', 'problem': '3+3', 'answer': '6'},
+    ])
+
+    # Abbreviated flags rejected by generate (allow_abbrev=False) and run_eval.sh
+    with pytest.raises(SystemExit):
+        cli.main(['generate', '--model', 'base', '--ta=other', '--suite', 'smoke', '--engine', 'fake'])
+    if bash:
+        env = dict(**__import__('os').environ, PYTHON=sys.executable)
+        bad = subprocess.run(
+            [bash, str(ROOT / 'scripts' / 'run_eval.sh'), 'base', 'orig_tag', 'smoke', '--engine', 'fake', '--ta=other'],
+            cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert bad.returncode != 0
+
+    # --require-gradable fails when expected raw.jsonl is missing
+    with pytest.raises(FileNotFoundError, match='missing expected generations'):
+        cli.main([
+            'score', '--evals-root', str(evals_root), '--bench-dir', str(bench_dir),
+            '--tags', 'nonexistent_tag', '--benchmarks', 'math500', '--require-gradable', '--workers', '1',
+        ])
+
+    # Paired compare rejects per-problem n swap even when sorted unique n-sets are both [1, 2]
+    write_jsonl(evals_root / 'left_tag' / 'math500' / 'raw.jsonl', [
+        {'sample_id': 'm/0', 'draw': 0, 'text': formats.ANSWER_SEP + r'\boxed{4}', 'tokens': 10, 'finish_reason': 'stop'},
+        {'sample_id': 'm/1', 'draw': 0, 'text': formats.ANSWER_SEP + r'\boxed{6}', 'tokens': 10, 'finish_reason': 'stop'},
+        {'sample_id': 'm/1', 'draw': 1, 'text': formats.ANSWER_SEP + r'\boxed{6}', 'tokens': 10, 'finish_reason': 'stop'},
+    ])
+    write_jsonl(evals_root / 'right_tag' / 'math500' / 'raw.jsonl', [
+        {'sample_id': 'm/0', 'draw': 0, 'text': formats.ANSWER_SEP + r'\boxed{4}', 'tokens': 10, 'finish_reason': 'stop'},
+        {'sample_id': 'm/0', 'draw': 1, 'text': formats.ANSWER_SEP + r'\boxed{4}', 'tokens': 10, 'finish_reason': 'stop'},
+        {'sample_id': 'm/1', 'draw': 0, 'text': formats.ANSWER_SEP + r'\boxed{6}', 'tokens': 10, 'finish_reason': 'stop'},
+    ])
+    with pytest.raises(RuntimeError, match='mismatched per-problem sample counts'):
+        cli.main([
+            'score', '--evals-root', str(evals_root), '--bench-dir', str(bench_dir),
+            '--tags', 'left_tag,right_tag', '--benchmarks', 'math500',
+            '--compare', 'left_tag:right_tag', '--workers', '1',
+        ])

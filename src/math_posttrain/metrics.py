@@ -119,6 +119,7 @@ def summarize(records: list, problems: dict, majority: dict | None = None, ks=(1
                  'any_reflection_rate': _mean([r.get('reflections', 0) > 0 for r in rows]),
                  'generations': len(rows)} for lv, rows in sorted(levels.items())}
     summary['per_problem_acc'] = {sid: p['acc'] for sid, p in sorted(per_problem.items())}
+    summary['per_problem_n'] = {sid: p['n'] for sid, p in sorted(per_problem.items())}
     return summary
 
 

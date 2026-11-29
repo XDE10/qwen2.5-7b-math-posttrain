@@ -43,6 +43,70 @@ def test_grpo_configs_build_cleanly(tmp_path):
         assert args.loss_type == cfg['loss_type']
 
 
+def test_grpo_semantic_field_guard_without_trl(tmp_path):
+    """Exercise semantic vs auxiliary GRPOConfig filtering even when TRL is not installed."""
+    from math_posttrain.grpo import build_grpo_config
+
+    cfg = load_config('grpo/mmr_dr50.json')
+
+    class _FullStub:
+        def __init__(
+            self, output_dir=None, max_steps=None, learning_rate=None, lr_scheduler_type=None,
+            lr_scheduler_kwargs=None, warmup_steps=None, per_device_train_batch_size=None,
+            gradient_accumulation_steps=None, num_generations=None, max_completion_length=None,
+            temperature=None, top_p=None, beta=None, epsilon=None, epsilon_high=None,
+            loss_type=None, scale_rewards=None, mask_truncated_completions=None,
+            num_iterations=None, disable_dropout=None, shuffle_dataset=None,
+            remove_unused_columns=None, bf16=None, gradient_checkpointing=None,
+            gradient_checkpointing_kwargs=None, logging_steps=None, save_strategy=None,
+            save_steps=None, save_total_limit=None, seed=None, report_to=None,
+            optim=None, vllm_importance_sampling_mode=None, use_vllm=None, use_cpu=None,
+        ):
+            self.loss_type = loss_type
+            self.vllm_importance_sampling_mode = vllm_importance_sampling_mode
+            self.max_steps = max_steps
+
+    # Missing auxiliary field `log_completions` is tolerated with warning
+    built = build_grpo_config(cfg, tmp_path / 'ok', smoke=True, max_steps=2, config_cls=_FullStub)
+    assert built.loss_type == 'dr_grpo'
+    assert built.vllm_importance_sampling_mode == 'token_mask'
+
+    class _MissingSemanticStub:
+        def __init__(
+            self, output_dir=None, max_steps=None, learning_rate=None, lr_scheduler_type=None,
+            lr_scheduler_kwargs=None, warmup_steps=None, per_device_train_batch_size=None,
+            gradient_accumulation_steps=None, num_generations=None, max_completion_length=None,
+            temperature=None, top_p=None, beta=None, epsilon=None, epsilon_high=None,
+            scale_rewards=None, mask_truncated_completions=None, num_iterations=None,
+            disable_dropout=None, shuffle_dataset=None, remove_unused_columns=None,
+            bf16=None, gradient_checkpointing=None, gradient_checkpointing_kwargs=None,
+            logging_steps=None, save_strategy=None, save_steps=None, save_total_limit=None,
+            seed=None, report_to=None, optim=None, use_vllm=None, use_cpu=None,
+        ):
+            pass
+
+    with pytest.raises(RuntimeError, match='loss_type'):
+        build_grpo_config(cfg, tmp_path / 'bad', smoke=True, max_steps=2, config_cls=_MissingSemanticStub)
+
+
+def test_resume_fails_before_model_resolution(tmp_path, monkeypatch):
+    from math_posttrain import grpo, train_sft
+
+    def _boom(*args, **kwargs):
+        raise AssertionError('resolve_model must not be called when --resume has no checkpoint')
+
+    monkeypatch.setattr(train_sft, 'resolve_model', _boom)
+    monkeypatch.setattr(grpo, 'resolve_model', _boom)
+
+    monkeypatch.setattr('sys.argv', ['train_sft', '--config', 'train/qfft_r1.json', '--out', str(tmp_path / 'sft'), '--resume'])
+    with pytest.raises(FileNotFoundError, match='--resume'):
+        train_sft.main()
+
+    monkeypatch.setattr('sys.argv', ['grpo', '--config', 'grpo/mmr_dr50.json', '--out', str(tmp_path / 'rl'), '--resume'])
+    with pytest.raises(FileNotFoundError, match='--resume'):
+        grpo.main()
+
+
 def test_mmr_reward_groups_and_format_scoring():
     pytest.importorskip('math_verify')
     from math_posttrain.mmr_grpo import MmrReward

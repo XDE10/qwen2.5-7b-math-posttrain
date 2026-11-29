@@ -70,10 +70,20 @@ class FinalAnswerReward:
         return [1.0 if r['status'] == 'correct' else 0.0 for r in results]
 
 
-def build_grpo_config(cfg: dict, out_dir: Path, *, smoke: bool, max_steps: int | None):
-    from trl import GRPOConfig
+SEMANTIC_GRPO_KEYS = frozenset({
+    'max_steps', 'learning_rate', 'lr_scheduler_type', 'lr_scheduler_kwargs', 'warmup_steps',
+    'per_device_train_batch_size', 'gradient_accumulation_steps', 'num_generations',
+    'max_completion_length', 'temperature', 'top_p', 'beta', 'epsilon', 'epsilon_high',
+    'loss_type', 'scale_rewards', 'mask_truncated_completions', 'num_iterations',
+    'vllm_importance_sampling_mode', 'optim', 'seed', 'disable_dropout', 'shuffle_dataset',
+})
 
-    fields = set(inspect.signature(GRPOConfig).parameters)
+
+def build_grpo_config(cfg: dict, out_dir: Path, *, smoke: bool, max_steps: int | None, config_cls=None):
+    if config_cls is None:
+        from trl import GRPOConfig as config_cls
+
+    fields = set(inspect.signature(config_cls).parameters)
     vllm = cfg.get('vllm', {})
     kwargs = dict(
         output_dir=str(out_dir),
@@ -112,7 +122,7 @@ def build_grpo_config(cfg: dict, out_dir: Path, *, smoke: bool, max_steps: int |
         kwargs['optim'] = cfg['optim']
     if 'lr_scheduler_kwargs' in cfg:
         kwargs['lr_scheduler_kwargs'] = cfg['lr_scheduler_kwargs']
-    if 'vllm_importance_sampling_mode' in cfg and 'vllm_importance_sampling_mode' in fields:
+    if 'vllm_importance_sampling_mode' in cfg:
         kwargs['vllm_importance_sampling_mode'] = cfg['vllm_importance_sampling_mode']
     if smoke:
         kwargs['use_vllm'] = False
@@ -126,7 +136,20 @@ def build_grpo_config(cfg: dict, out_dir: Path, *, smoke: bool, max_steps: int |
             vllm_enable_sleep_mode=bool(vllm.get('enable_sleep_mode', True)),
             vllm_max_model_length=cfg['max_prompt_tokens'] + cfg['max_completion_length'],
         )
-    return GRPOConfig(**{k: v for k, v in kwargs.items() if k in fields})
+    dropped = sorted(k for k in kwargs if k not in fields)
+    semantic_dropped = [
+        k for k in dropped
+        if k in SEMANTIC_GRPO_KEYS and kwargs[k] is not None
+    ]
+    if semantic_dropped:
+        raise RuntimeError(
+            f'Installed GRPOConfig does not support configured experimental parameter(s): '
+            f'{", ".join(semantic_dropped)}'
+        )
+    aux_dropped = [k for k in dropped if k not in semantic_dropped and kwargs[k] is not None]
+    if aux_dropped:
+        log(f'WARNING: GRPOConfig ignores unsupported auxiliary field(s): {", ".join(aux_dropped)}')
+    return config_cls(**{k: v for k, v in kwargs.items() if k in fields})
 
 
 def load_pool(pool_path: Path) -> list[dict]:
@@ -161,6 +184,13 @@ def main() -> None:
     ws = workspace()
     run_name = cfg['run_name']
     out_dir = Path(a.out) if a.out else ws.runs / run_name
+    resume_ckpt = None
+    if a.resume:
+        resume_ckpt = latest_checkpoint(out_dir)
+        if resume_ckpt is None:
+            raise FileNotFoundError(
+                f'--resume requested, but no checkpoint-* directory exists under {out_dir}'
+            )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     pool_path = Path(a.pool) if a.pool else ws.data_dir / cfg['pool_file']
@@ -229,7 +259,6 @@ def main() -> None:
         if mmr_cfg:
             reward.eos.update(trainer.eos_token_ids)
         try:
-            resume_ckpt = latest_checkpoint(out_dir) if a.resume else None
             trainer.train(resume_from_checkpoint=resume_ckpt)
         finally:
             journal.close()

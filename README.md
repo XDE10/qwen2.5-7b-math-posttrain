@@ -19,27 +19,29 @@ Trained weights are hosted on Hugging Face Hub and load directly via `transforme
 
 ---
 
-## Key Benchmark Results (Unified 32K Native RoPE, `mean@n`)
+## Key Benchmark Results (Unified 32K Native RoPE, `mean@n`, Tier-A Recomputable)
 
-All models share identical prompt tokens, native 32K RoPE (no YaRN), `temperature=0.6`, `top_p=0.95`, deterministic per-(problem, draw) seeds, and `Math-Verify 0.9.0` final-segment last-`\boxed{}` grading (no LLM judge; 4,599 generations per model: AIME24 ×16, AIME25 ×16, AMC23 ×8, MATH-500 ×4, GSM8K ×1):
+All models share identical prompt tokens, native 32K RoPE (no YaRN; `qwen_math` uses native 4K), `temperature=0.6`, `top_p=0.95`, deterministic per-(problem, draw) seeds, and `Math-Verify 0.9.0` grading (final segment after the last `<|im_start|>answer` / `</think>`, or full text for plain Instruct models without either tag; last `\boxed{}` first, comma-joined distinct boxes for multi-answer questions, and Math-Verify tail fallback when unboxed; no LLM judge; 4,599 generations per model: AIME24 ×16, AIME25 ×16, AMC23 ×8, MATH-500 ×4, GSM8K ×1; `grader_failure_rate = 0.0` across all 8 primary models). Every formal score and paired bootstrap CI below is **Tier-A recomputable on CPU** from [`results/per_problem_ledger.json`](results/per_problem_ledger.json) via `math-posttrain verify-results`:
 
 | Model | AIME24 (×16) | AIME25 (×16) | AMC23 (×8) | **Comp100** | MATH-500 (×4) | GSM8K (×1) | Notes |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `Qwen/Qwen2.5-7B-Instruct` (`base`) | 11.25% | 7.71% | 50.94% | **26.06%** | 76.80% | 91.58% | Pinned rev `a09a354` |
-| `lwl-uestc/QFFT-S1-7B` (`qfft_official`) | 20.83% | 16.04% | 61.25% | **35.56%** | 81.10% | 92.27% | Re-evaluated under same protocol |
-| `PJiNH/QFFT-repro-S1.1-SFT-7B` (`sft_repro`) | 18.75% | 16.88% | 61.25% | **35.19%** | 81.70% | 92.34% | ~2× longer output (GSM8K 2,191 tok) |
-| `Qwen/Qwen2.5-Math-7B-Instruct` (`qwen_math`, 4K) | 12.29% | 11.46% | 55.63% | **29.38%** | 83.40% | 95.30% | Math-specialized 4K reference |
-| **`R1 QFFT-750` (Primary)** | **18.54%** | **14.79%** | **59.06%** | **33.63%** | **80.50%** | **91.43%** | **`+7.56 pp` `[+3.88, +11.44]` vs base** |
-| **`R1 + MMR-DR-GRPO 50 steps`** | **18.75%** | **16.25%** | **60.00%** | **34.50%** | **80.35%** | **92.42%** | `+0.88 pp` `[−1.38, +3.31]` vs QFFT |
+| `Qwen/Qwen2.5-7B-Instruct` (`base`) | 11.25% | 7.71% | 50.94% | **26.06%** | 76.80% | 91.58% | Pinned rev `a09a354` (Tier-A) |
+| `lwl-uestc/QFFT-S1-7B` (`qfft_official`) | 20.83% | 16.04% | 61.25% | **35.56%** | 81.10% | 92.27% | Same protocol (Tier-A) |
+| `PJiNH/QFFT-repro-S1.1-SFT-7B` (`sft_repro`) | 18.75% | 16.88% | 61.25% | **35.19%** | 81.70% | 92.34% | Accuracy Tier-A; length ~2× / GSM8K 2,191 tok (Tier-B) |
+| `Qwen/Qwen2.5-Math-7B-Instruct` (`qwen_math`, 4K) | 12.29% | 11.46% | 55.63% | **29.38%** | 83.40% | 95.30% | Native 4K math reference (Tier-A) |
+| **`R1 QFFT-750` (Primary)** | **18.54%** | **14.79%** | **59.06%** | **33.63%** | **80.50%** | **91.43%** | **`+7.56 pp` `[+3.88, +11.44]` vs base (Tier-A)** |
+| **`R1 + MMR-DR-GRPO 50 steps`** | **18.75%** | **16.25%** | **60.00%** | **34.50%** | **80.35%** | **92.42%** | `+0.88 pp` `[−1.38, +3.31]` vs QFFT (Tier-A) |
 
 ### Key Takeaways
-- **Statistically significant QFFT gain with concise easy-problem reasoning**: Full-parameter QFFT on 1,000 decontaminated DeepSeek-R1 trajectories lifts Comp100 by **`+7.56 pp` (`[+3.88, +11.44]`)** and MATH-500 from `76.80% → 80.50%`, matching the official QFFT anchor within `−1.94 pp` (CI crosses 0) while keeping GSM8K responses concise (`476` tokens vs `2,191` tokens for SFT).
-- **Honest RL findings & root-cause diagnostics**:
-  - `MMR-50` is the most balanced complete 5-benchmark RL checkpoint (`34.50%` Comp100, `92.42%` GSM8K, `maj@16` +6.7 / +10.0 pp on AIME24/25), though its paired 95% CI vs QFFT crosses zero (`[−1.38, +3.31]`);
-  - Switching colocated vLLM importance sampling from `sequence_mask` to `token_mask` keeps accuracy unchanged (`+0.21 pp`) on a 59-problem 2026 competition holdout while **shortening outputs by 16.8% (−1,743.5 tokens)**;
-  - Detailed telemetry and offline rollout replay explain why extending MMR-DR-GRPO to 311 steps stalled (16K `dr_grpo` denominator dilution + tiny `1e-6` LoRA LR + `beta=0.04` pinning KL at `0.0022–0.0031`, compounded by MMR/cosine reward inversion giving negative advantages to 145/181 correct responses in all-correct groups).
+- **Statistically significant QFFT gain with concise easy-problem reasoning**: Full-parameter QFFT on the historical 1,000-row decontaminated DeepSeek-R1 set lifts Comp100 by **`+7.56 pp` (`[+3.88, +11.44]`, `p < 0.001`, Tier-A)** and MATH-500 from `76.80% → 80.50%` (Tier-A). Relative to the public `qfft_official` anchor, the paired gap is `−1.94 pp` (`95% CI [−4.06, +0.06]`, spanning zero, Tier-A; equivalence is not formally claimed). In archived length/stratification summaries (Tier-B), `R1 QFFT-750` stays concise on easy problems while allocating long chains to harder items (GSM8K `476` tok vs SFT `2,191` tok; MATH-500 Level 1 `521` tok / `7.6%` reflection vs Level 5 `6,374` tok / `50.7%` reflection).
+- **Honest RL findings & mechanistic diagnostics**:
+  - `MMR-50` (50 steps inside its 500-step schedule's 50-step warmup ramp) is the most balanced complete 5-benchmark RL checkpoint (`34.50%` Comp100, `92.42%` GSM8K, Tier-A; archived AIME24/25 `maj@16` `+6.7 / +10.0 pp`, Tier-B), though its paired 95% CI vs QFFT crosses zero (`[−1.38, +3.31]`, Tier-A);
+  - Switching colocated vLLM importance sampling from `sequence_mask` to `token_mask` on a 59-problem 2026 competition holdout (Tier-B historical archive) yields an accuracy difference of `+0.21 pp` (`95% CI [−2.54, +2.97]`, permitting small degradation) alongside a **−16.8% point-estimate length reduction (`−1,743.5` tokens, `95% CI [−2,681.6, −841.9]` tokens)**;
+  - Telemetry and offline replay across the 311-step MMR extension (Tier-B historical archive) support mechanistic diagnoses for why RL stalled (KL pinned at `0.0022–0.0031` under 16K `dr_grpo` denominator + `1e-6` LoRA LR + `beta=0.04`, plus composite reward inversion giving negative advantages to 145/181 correct draws in all-correct groups), with single-variable causal ablations left for future work.
 
-See [`results/eval_summary.md`](results/eval_summary.md) and [`docs/experiment_report.md`](docs/experiment_report.md) (in Chinese) for full tables and technical analysis.
+> **Published Checkpoints vs. Clean Public Recipes**: See [`results/provenance.json`](results/provenance.json). The published Hugging Face weights (`qfft_r1`, `mmr50_lora`) were trained on historical frozen v93 inputs (1,000-row replaced s1K-1.1 with registered `data_sha256: 047df3c8...`; 400-row approved OpenR1 draw `52914cf8...` at commit `85f98e3`). For clone-and-run cleanliness, the default public scripts build **996** drop-only decontaminated s1K-1.1 rows and a deterministic pinned-revision OpenR1 RL pool (`bd025079093a`), and `configs/grpo/dapo_16k.json` is an updated `token_mask` example distinct from the historical 30-step `sequence_mask` pilot.
+
+See [`results/eval_summary.md`](results/eval_summary.md), [`results/provenance.json`](results/provenance.json), and [`docs/experiment_report.md`](docs/experiment_report.md) (in Chinese) for full tables, provenance, and technical analysis.
 
 ---
 
@@ -56,6 +58,7 @@ cd qwen2.5-7b-math-posttrain
 
 pip install -e ".[dev,data]"
 math-posttrain doctor
+math-posttrain verify-results
 pytest -q
 ```
 
@@ -124,10 +127,15 @@ qwen2.5-7b-math-posttrain/
 ├── requirements/                  # Stage-isolated dependency files (`train.txt`, `eval.txt`, `rl.txt`)
 ├── scripts/                       # One-click evaluation & training entrypoints
 ├── src/math_posttrain/            # Core Python package
-├── results/eval_summary.md        # Complete benchmark results, paired CIs, and length stats
+├── results/
+│   ├── eval_summary.md            # Complete benchmark results, paired CIs, and length stats
+│   ├── per_problem_ledger.json    # Compact Tier-A per-problem counts (<100 KB, zero raw text)
+│   └── provenance.json            # Dual-track checkpoint provenance & Tier A/B auditability index
 ├── docs/experiment_report.md      # Technical report & RL failure-mode post-mortem
 └── tests/                         # Fast unit & zero-GPU end-to-end test suite
 ```
+
+> **Verification Scope**: GitHub Actions CI covers CPU unit tests, Tier-A ledger recomputation (`math-posttrain verify-results`), and the offline `FakeEngine` evaluation/scoring entrypoint on Linux. Historical single-GPU training and checkpoint resumes ran on Linux RTX PRO 6000; GPU resume-equivalence benchmarks and single-variable RL ablations are deferred to future work. On Windows, `MmrReward` disables `signal.alarm` timeouts (in-process, no outer worker timeout), while `grading.Grader` enforces worker-process timeouts across platforms.
 
 ### Environment Variables
 

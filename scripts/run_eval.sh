@@ -34,17 +34,77 @@ else
   echo "Error: Python 3 interpreter not found. Set PYTHON=/path/to/python." >&2
   exit 1
 fi
-export PYTHONPATH="$REPO/src${PYTHONPATH:+:$PYTHONPATH}"
+case "$(uname -s 2>/dev/null || echo '')" in
+  MINGW*|MSYS*|CYGWIN*)
+    SRC_DIR="$(cygpath -w "$REPO/src" 2>/dev/null || echo "$REPO/src")"
+    export PYTHONPATH="$SRC_DIR${PYTHONPATH:+;$PYTHONPATH}"
+    ;;
+  *)
+    export PYTHONPATH="$REPO/src${PYTHONPATH:+:$PYTHONPATH}"
+    ;;
+esac
 export PYTHONUTF8=1
 
-BENCH_DIR="${MATH_POSTTRAIN_DATA_DIR:-$REPO/data}/benchmarks"
-case "$SUITE" in
-  full)        NEEDED=(math500 aime24 aime25 amc23 gsm8k) ;;
-  competition) NEEDED=(aime24 aime25 amc23) ;;
-  quick)       NEEDED=(math500 aime24 aime25 amc23) ;;
-  smoke)       NEEDED=(math500 aime24) ;;
-  *)           NEEDED=(math500) ;;
-esac
+BENCH_DIR_OVERRIDE=""
+EVALS_ROOT_OVERRIDE=""
+BENCHMARKS_OVERRIDE=""
+EXTRA_ARGS=("$@")
+i=0
+while [[ $i -lt ${#EXTRA_ARGS[@]} ]]; do
+  arg="${EXTRA_ARGS[$i]}"
+  case "$arg" in
+    --bench-dir)
+      [[ -n "$BENCH_DIR_OVERRIDE" ]] && { echo "Error: duplicate --bench-dir" >&2; exit 2; }
+      i=$((i + 1))
+      [[ $i -ge ${#EXTRA_ARGS[@]} ]] && { echo "Error: --bench-dir requires a value" >&2; exit 2; }
+      BENCH_DIR_OVERRIDE="${EXTRA_ARGS[$i]}"
+      ;;
+    --bench-dir=*)
+      [[ -n "$BENCH_DIR_OVERRIDE" ]] && { echo "Error: duplicate --bench-dir" >&2; exit 2; }
+      BENCH_DIR_OVERRIDE="${arg#--bench-dir=}"
+      ;;
+    --evals-root)
+      [[ -n "$EVALS_ROOT_OVERRIDE" ]] && { echo "Error: duplicate --evals-root" >&2; exit 2; }
+      i=$((i + 1))
+      [[ $i -ge ${#EXTRA_ARGS[@]} ]] && { echo "Error: --evals-root requires a value" >&2; exit 2; }
+      EVALS_ROOT_OVERRIDE="${EXTRA_ARGS[$i]}"
+      ;;
+    --evals-root=*)
+      [[ -n "$EVALS_ROOT_OVERRIDE" ]] && { echo "Error: duplicate --evals-root" >&2; exit 2; }
+      EVALS_ROOT_OVERRIDE="${arg#--evals-root=}"
+      ;;
+    --benchmarks)
+      [[ -n "$BENCHMARKS_OVERRIDE" ]] && { echo "Error: duplicate --benchmarks" >&2; exit 2; }
+      i=$((i + 1))
+      [[ $i -ge ${#EXTRA_ARGS[@]} ]] && { echo "Error: --benchmarks requires a value" >&2; exit 2; }
+      BENCHMARKS_OVERRIDE="${EXTRA_ARGS[$i]}"
+      ;;
+    --benchmarks=*)
+      [[ -n "$BENCHMARKS_OVERRIDE" ]] && { echo "Error: duplicate --benchmarks" >&2; exit 2; }
+      BENCHMARKS_OVERRIDE="${arg#--benchmarks=}"
+      ;;
+    --engine|--tokenizer|--gpu-memory-utilization|--max-num-seqs|--attention-backend)
+      i=$((i + 1))
+      [[ $i -ge ${#EXTRA_ARGS[@]} ]] && { echo "Error: $arg requires a value" >&2; exit 2; }
+      ;;
+    --engine=*|--tokenizer=*|--gpu-memory-utilization=*|--max-num-seqs=*|--attention-backend=*)
+      ;;
+    *)
+      echo "Error: unsupported or conflicting flag '$arg' in scripts/run_eval.sh (use full flag names or call generate/score directly)" >&2
+      exit 2
+      ;;
+  esac
+  i=$((i + 1))
+done
+
+BENCH_DIR="${BENCH_DIR_OVERRIDE:-${MATH_POSTTRAIN_DATA_DIR:-$REPO/data}/benchmarks}"
+if [[ -n "$BENCHMARKS_OVERRIDE" ]]; then
+  SCORE_BENCHMARKS="$BENCHMARKS_OVERRIDE"
+else
+  SCORE_BENCHMARKS="$("$PY" -c "import sys; from math_posttrain.common import load_config; from math_posttrain.generate import suite_spec; print(','.join(suite_spec(sys.argv[1], load_config('eval.json'))))" "$SUITE")"
+fi
+IFS=',' read -r -a NEEDED <<< "$SCORE_BENCHMARKS"
+
 MISSING=0
 for b in "${NEEDED[@]}"; do
   if [[ ! -f "$BENCH_DIR/$b.jsonl" ]]; then
@@ -53,12 +113,24 @@ for b in "${NEEDED[@]}"; do
   fi
 done
 if [[ "$MISSING" -eq 1 ]]; then
+  if [[ -n "$BENCH_DIR_OVERRIDE" ]]; then
+    echo "Error: missing benchmark files under custom --bench-dir $BENCH_DIR" >&2
+    exit 2
+  fi
   echo "==> Benchmarks missing under $BENCH_DIR; downloading pinned benchmarks..."
   "$PY" -m math_posttrain.prepare_data --benchmarks
 fi
 
-echo "==> [1/2] Generating responses: model=$MODEL tag=$TAG suite=$SUITE"
+echo "==> [1/2] Generating responses: model=$MODEL tag=$TAG suite=$SUITE benchmarks=$SCORE_BENCHMARKS"
 "$PY" -m math_posttrain.generate --model "$MODEL" --tag "$TAG" --suite "$SUITE" "$@"
 
-echo "==> [2/2] Scoring responses with Math-Verify..."
-"$PY" -m math_posttrain.score --tags "$TAG"
+SCORE_ARGS=(--tags "$TAG" --benchmarks "$SCORE_BENCHMARKS" --require-gradable)
+if [[ -n "$BENCH_DIR_OVERRIDE" ]]; then
+  SCORE_ARGS+=(--bench-dir "$BENCH_DIR_OVERRIDE")
+fi
+if [[ -n "$EVALS_ROOT_OVERRIDE" ]]; then
+  SCORE_ARGS+=(--evals-root "$EVALS_ROOT_OVERRIDE")
+fi
+
+echo "==> [2/2] Scoring responses with Math-Verify (--require-gradable)..."
+"$PY" -m math_posttrain.score "${SCORE_ARGS[@]}"

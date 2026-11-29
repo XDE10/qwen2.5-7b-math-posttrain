@@ -20,6 +20,7 @@ COMMANDS: dict[str, tuple[str, str]] = {
     'merge-lora': ('math_posttrain.merge_lora', 'Merge a LoRA adapter into its base checkpoint'),
     'generate': ('math_posttrain.generate', 'Run resumable 32K vLLM evaluation generation (or --engine fake)'),
     'score': ('math_posttrain.score', 'Grade generations with Math-Verify and compute paired bootstrap CIs'),
+    'verify-results': ('math_posttrain.verify_results', 'Recompute & verify Tier-A headline metrics and bootstrap CIs on CPU'),
 }
 
 _DIST_NAMES: dict[str, str] = {

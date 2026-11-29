@@ -19,10 +19,10 @@ from pathlib import Path
 
 from math_posttrain.common import (
     JsonlAppender, gpu_profile, load_config, log, now_iso, read_json, read_jsonl,
-    sha256_file, sha256_json, workspace, write_json, write_jsonl,
+    sha256_file, sha256_json, sha256_text, workspace, write_json, write_jsonl,
 )
 from math_posttrain.formats import SYSTEM_PROMPT, prompt_ids
-from math_posttrain.models import max_model_len, resolve_model, resolve_tokenizer
+from math_posttrain.models import max_model_len, registry, resolve_model, resolve_tokenizer
 
 STOP_IDS = [151645, 151643]  # <|im_end|>, <|endoftext|>
 
@@ -140,8 +140,65 @@ def _default_tag(model_spec: str) -> str:
     return clean.replace('/', '_')
 
 
+_MODEL_FINGERPRINT_FILES = (
+    'config.json', 'generation_config.json', 'adapter_config.json',
+    'model.safetensors.index.json', 'p1_model_identity.json',
+)
+_TOKENIZER_FINGERPRINT_FILES = (
+    'tokenizer.json', 'tokenizer_config.json', 'special_tokens_map.json',
+    'added_tokens.json', 'chat_template.jinja', 'vocab.json', 'merges.txt',
+)
+
+
+def _dir_fingerprint(path: Path, filenames: tuple[str, ...], *, include_weights: bool = False) -> dict:
+    files = {}
+    for name in filenames:
+        fp = path / name
+        if fp.is_file():
+            files[name] = sha256_file(fp)
+    out: dict = {'files_sha256': files}
+    if include_weights:
+        weights = sorted(list(path.glob('*.safetensors')) + list(path.glob('*.bin')))
+        if weights:
+            out['weights_sha256'] = {w.name: sha256_file(w) for w in weights}
+    return out
+
+
+def _snapshot_revision(resolved_path: Path | None) -> str | None:
+    if resolved_path is not None and resolved_path.parent.name == 'snapshots' and len(resolved_path.name) >= 7:
+        return resolved_path.name
+    return None
+
+
+def _describe_artifact(spec: str, resolved_path: Path | None, *, kind: str, tok=None) -> dict:
+    models = registry()
+    info: dict = {'spec': spec}
+    if spec in models:
+        entry = models[spec]
+        info['repo'] = entry['repo']
+        if entry.get('revision'):
+            info['revision'] = entry['revision']
+    elif '/' in spec and not Path(spec).exists():
+        info['repo'] = spec
+    snap_rev = _snapshot_revision(resolved_path)
+    if snap_rev:
+        info['resolved_revision'] = snap_rev
+    if resolved_path is not None and resolved_path.is_dir():
+        fnames = _TOKENIZER_FINGERPRINT_FILES if kind == 'tokenizer' else _MODEL_FINGERPRINT_FILES
+        info['fingerprint'] = _dir_fingerprint(
+            resolved_path, fnames, include_weights=(kind == 'model'),
+        )
+    if tok is not None:
+        tpl = getattr(tok, 'chat_template', None)
+        if tpl is not None:
+            info['chat_template_sha256'] = sha256_text(str(tpl))
+    return info
+
+
 def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False,
+    )
     p.add_argument('--model', required=True, help='Registry alias, HF repo ID, `run:<name>`, or local path')
     p.add_argument('--tag', help='Output folder name under outputs/evals/ (default: derived from --model)')
     p.add_argument('--suite', default='full', help='Suite name from configs/eval.json (default: full)')
@@ -177,10 +234,24 @@ def main() -> None:
     max_len = min(max_model_len(a.model, model_path), int(ev['max_model_len']))
 
     tok = None
+    tok_spec = a.tokenizer or 'base'
+    tok_path = None
     if a.engine == 'vllm' or a.tokenizer:
         from transformers import AutoTokenizer
-        tok_path = resolve_tokenizer(a.tokenizer or 'base')
+        tok_path = resolve_tokenizer(tok_spec)
         tok = AutoTokenizer.from_pretrained(tok_path)
+
+    if a.engine == 'vllm':
+        resolved_model_id = _describe_artifact(a.model, model_path, kind='model')
+        prompt_tok_id = _describe_artifact(tok_spec, tok_path, kind='tokenizer', tok=tok)
+        vllm_tok_id = _describe_artifact(a.model, model_path, kind='tokenizer')
+    else:
+        resolved_model_id = {'engine': 'fake', 'spec': a.model}
+        prompt_tok_id = (
+            _describe_artifact(tok_spec, tok_path, kind='tokenizer', tok=tok)
+            if tok is not None else {'engine': 'fake', 'mode': 'ascii_ord_prefix'}
+        )
+        vllm_tok_id = {'engine': 'fake'}
 
     jobs, answers, plans = [], {}, {}
     for name in names:
@@ -192,6 +263,9 @@ def main() -> None:
         out_dir = evals_root / tag / name
         protocol = {
             'model': a.model,
+            'resolved_model': resolved_model_id,
+            'prompt_tokenizer': prompt_tok_id,
+            'vllm_tokenizer': vllm_tok_id,
             'benchmark': name,
             'benchmark_sha256': sha256_file(bench_dir / f'{name}.jsonl'),
             'n': spec['n'],
@@ -205,12 +279,27 @@ def main() -> None:
             'engine': a.engine,
         }
         id_path = out_dir / 'identity.json'
-        if id_path.exists() and read_json(id_path)['protocol'] != protocol:
-            raise RuntimeError(f'{id_path}: protocol differs from existing outputs; choose another --tag')
-        write_json(id_path, {'protocol': protocol, 'protocol_sha256': sha256_json(protocol), 'updated': now_iso()})
-
         raw_path = out_dir / 'raw.jsonl'
         existing = {(r['sample_id'], r['draw']): r for r in read_jsonl(raw_path)}
+        if existing and not id_path.exists():
+            raise RuntimeError(
+                f'{raw_path}: existing generations have no identity.json; choose another --tag'
+            )
+        if id_path.exists():
+            old_proto = read_json(id_path).get('protocol', {})
+            missing_proof = [
+                k for k in ('resolved_model', 'prompt_tokenizer', 'vllm_tokenizer')
+                if k not in old_proto
+            ]
+            if existing and missing_proof:
+                raise RuntimeError(
+                    f'{id_path}: legacy identity lacks {", ".join(missing_proof)}; '
+                    'cannot resume into existing raw.jsonl — choose another --tag'
+                )
+            if old_proto != protocol:
+                raise RuntimeError(f'{id_path}: protocol differs from existing outputs; choose another --tag')
+        write_json(id_path, {'protocol': protocol, 'protocol_sha256': sha256_json(protocol), 'updated': now_iso()})
+
         if existing:
             write_jsonl(raw_path, list(existing.values()))
         done = set(existing)

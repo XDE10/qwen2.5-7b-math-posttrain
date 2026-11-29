@@ -30,6 +30,9 @@ jobs:
       - name: Run CLI self-check
         run: math-posttrain doctor
 
+      - name: Verify Tier-A per-problem results ledger
+        run: math-posttrain verify-results
+
       - name: Run unit and zero-GPU E2E tests
         run: pytest -v
 
