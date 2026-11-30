@@ -116,6 +116,16 @@ bash scripts/run_train_grpo.sh grpo/dapo_16k.json    # 或 DAPO-GRPO 配置
 
 ---
 
+## GPU 实机验收
+
+2026-11-30，在单张 NVIDIA L4 上对提交 `1717a2e` 完成了手动 GPU 验收。测试使用单层、约 977 万参数的最小 Qwen2 模型和固定版本的 Qwen2.5 tokenizer。
+
+- **QFFT 断点续跑**。使用 DeepSpeed ZeRO-2 CPU offload 和 Liger，在 step 1 保存后中断，再恢复到 step 2。最终权重与不中断对照完全一致。改变 `--max-steps` 后续跑会被拒绝。
+- **LoRA 合并**。在 CUDA 上训练一步得到 adapter，合并后重新加载。合并模型与挂载 adapter 时的 BF16 logits 最大绝对差为 `0.00390625`，重载后 `use_cache=True`。
+- **vLLM 评测**。vLLM 0.33.0 使用 `FLASH_ATTN` 对一道题生成两次。续跑保留首条记录，并复现了缺失的一条输出。切换 backend 会被拒绝，Math-Verify 将两条输出均记为 `no_answer`。
+
+这次验收覆盖最小模型的执行链路。完整 7B 训练与续跑、公开发布的 7B 基座和 adapter 配对、监督 SFT 与 GRPO/MMR 训练入口、正式 32K 评测准确率均未纳入本次验收。[实验报告](docs/experiment_report.md#42-gpu-实机验收)
+
 ## 目录结构
 
 ```text
@@ -143,7 +153,7 @@ qwen2.5-7b-math-posttrain/
 └── tests/                         # 覆盖核心链路与 MMR 算法的高速单测
 ```
 
-> **验收与平台边界说明**：GitHub Actions CI 覆盖 Linux CPU 单测、Tier-A 账本复算（`math-posttrain verify-results`）与离线 `FakeEngine` 一键评测闭环；历史单卡训练与续跑执行于实验期 Linux RTX PRO 6000 环境，GPU 恢复等价性基准测试与单变量 RL 消融归入后续工作。Windows 平台下 `MmrReward` 为进程内运行并禁用 `signal.alarm` 超时（无外层 worker 超时），而正式评测 `grading.Grader` 跨平台具备外层子进程硬超时。
+> GitHub Actions CI 覆盖 Linux CPU 单测、Tier-A 账本复算（`math-posttrain verify-results`）与离线 `FakeEngine` 评测和评分。GPU 验收为手动运行。Windows 上的进程内 `MmrReward` 没有 `signal.alarm` 或外层 worker 超时。评测侧的 `grading.Grader` 在各平台均使用子进程超时。
 
 ### 可选环境变量
 

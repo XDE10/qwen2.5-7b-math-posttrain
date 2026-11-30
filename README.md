@@ -116,6 +116,16 @@ Data preparation verifies cached benchmark checksums before decontamination. Reb
 
 ---
 
+## GPU Smoke Test
+
+On 2026-11-30, the manual GPU check passed on one NVIDIA L4 using commit `1717a2e`, a one-layer Qwen2 fixture with 9.77M parameters, and the pinned Qwen2.5 tokenizer.
+
+- **QFFT checkpoint resume.** DeepSpeed ZeRO-2 with CPU offload and Liger saved at step 1 and resumed to step 2. Final weights matched the uninterrupted control exactly. Changing `--max-steps` was rejected.
+- **LoRA merge.** A one-step CUDA adapter was merged and reloaded. Merged BF16 logits differed from the attached-adapter logits by at most `0.00390625`, with `use_cache=True` after reload.
+- **vLLM evaluation.** vLLM 0.33.0 used `FLASH_ATTN` for two draws on one question. Resuming retained the first draw and reproduced the missing one. A backend change was rejected, and Math-Verify scored both draws as `no_answer`.
+
+This check covered the small-fixture execution paths. Full-size 7B training and resume, the published 7B weight and adapter pair, the supervised SFT and GRPO/MMR training paths, and formal 32K benchmark accuracy remain outside its scope. [Experiment report](docs/experiment_report.md#42-gpu-实机验收)
+
 ## Repository Structure
 
 ```text
@@ -143,7 +153,7 @@ qwen2.5-7b-math-posttrain/
 └── tests/                         # Fast unit & zero-GPU end-to-end test suite
 ```
 
-> **Verification Scope**: GitHub Actions CI covers CPU unit tests, Tier-A ledger recomputation (`math-posttrain verify-results`), and the offline `FakeEngine` evaluation/scoring entrypoint on Linux. Historical single-GPU training and checkpoint resumes ran on Linux RTX PRO 6000; GPU resume-equivalence benchmarks and single-variable RL ablations are deferred to future work. On Windows, `MmrReward` disables `signal.alarm` timeouts (in-process, no outer worker timeout), while `grading.Grader` enforces worker-process timeouts across platforms.
+> GitHub Actions CI runs Linux CPU tests, Tier-A ledger recomputation (`math-posttrain verify-results`), and offline `FakeEngine` evaluation and scoring. The GPU smoke test was manual. On Windows, in-process `MmrReward` runs without `signal.alarm` or an outer worker timeout. The evaluation `grading.Grader` enforces worker-process timeouts across platforms.
 
 ### Environment Variables
 
