@@ -152,4 +152,4 @@ Never hardcode machine-specific paths. All runtime locations resolve through `ma
    - `prepare_data.py` builds clean public recipes (996-row drop-only s1K-1.1 and pinned-revision OpenR1 RL pool with manifest), which are explicitly separated from historical published checkpoint inputs in `results/provenance.json`.
    - Repository CI covers CPU unit tests, `verify-results`, and offline `FakeEngine` eval E2E on Linux; GPU resume-equivalence benchmarks and single-variable RL ablations are deferred to future work.
 4. **Export inference-ready checkpoints**: `train_sft.py` and `merge_lora.py` must set `model.config.use_cache = True` before saving; published LoRA `adapter_config.json` must never reference a local temporary directory in `base_model_name_or_path`.
-5. **Bilingual docs sync**: When changing CLI commands, configs, or results, update both `README.md` (English) and `README.zh-CN.md` (Chinese) together, then run `math-posttrain doctor` and `pytest -v`.
+5. **Bilingual docs sync**: When changing CLI commands, configs, or results, update the English and Simplified Chinese sections of `README.md` together, then run `math-posttrain doctor` and `pytest -v`.
