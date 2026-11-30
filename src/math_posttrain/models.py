@@ -33,8 +33,9 @@ def resolve_model(spec: str) -> Path:
     - Registry alias from `configs/eval.json` (e.g. `base`, `qfft_r1`, `qfft_official`)
     - Any Hugging Face repository ID (`owner/repo`)
     """
+    models = registry()
     local = Path(spec)
-    if local.exists():
+    if spec not in models and local.exists():
         return local.resolve()
 
     if spec.startswith('run:'):
@@ -44,7 +45,6 @@ def resolve_model(spec: str) -> Path:
             raise FileNotFoundError(f'No trained weights found for {spec!r} at {target}')
         return target.resolve()
 
-    models = registry()
     if spec in models:
         entry = models[spec]
         repo, rev = entry['repo'], entry.get('revision')
@@ -65,12 +65,12 @@ def resolve_model(spec: str) -> Path:
 
 def resolve_tokenizer(spec: str = 'base') -> Path:
     """Resolve only tokenizer files (~11 MB for Qwen2.5) without downloading full 14 GB weights."""
+    models = registry()
     local = Path(spec)
-    if local.exists():
+    if spec not in models and local.exists():
         return local.resolve()
     if spec.startswith('run:'):
         return resolve_model(spec)
-    models = registry()
     if spec in models:
         entry = models[spec]
         repo, rev = entry['repo'], entry.get('revision')
@@ -131,11 +131,16 @@ def describe_artifact(spec: str, resolved_path: Path | None, *, kind: str = 'mod
         info['repo'] = entry['repo']
         if entry.get('revision'):
             info['revision'] = entry['revision']
-    elif '/' in spec and not Path(spec).exists():
+    elif _looks_like_hf_repo(spec) and not Path(spec).exists():
         info['repo'] = spec
     snap_rev = snapshot_revision(resolved_path)
     if snap_rev:
         info['resolved_revision'] = snap_rev
+        cache_dir = resolved_path.parent.parent.name
+        if cache_dir.startswith('models--'):
+            repo = cache_dir.removeprefix('models--').replace('--', '/')
+            if _looks_like_hf_repo(repo):
+                info.setdefault('repo', repo)
     if resolved_path is not None and resolved_path.is_dir():
         fnames = TOKENIZER_FINGERPRINT_FILES if kind == 'tokenizer' else MODEL_FINGERPRINT_FILES
         info['fingerprint'] = dir_fingerprint(
@@ -168,6 +173,7 @@ def sanitize_adapter_export(adapter_dir: Path, base_spec: str, base_path: Path) 
         cfg = read_json(cfg_path)
         if portable:
             cfg['base_model_name_or_path'] = portable
+            cfg['revision'] = identity.get('resolved_revision') or identity.get('revision')
             write_json(cfg_path, cfg)
     write_json(adapter_dir / 'adapter_base_identity.json', identity)
     return identity
@@ -191,48 +197,31 @@ def verify_adapter_base(base_spec: str, base_path: Path, adapter_spec: str, adap
 
     models = registry()
     base_id = describe_artifact(base_spec, base_path, kind='model')
-    base_rev = base_id.get('revision') or base_id.get('resolved_revision')
-
-    # 1. Registry-declared base_model for published adapters (e.g. mmr50_lora -> qfft_r1)
-    if adapter_spec in models and models[adapter_spec].get('base_model'):
-        exp_alias = models[adapter_spec]['base_model']
-        exp_entry = models[exp_alias]
-        exp_repo = exp_entry['repo']
-        exp_rev = exp_entry.get('revision')
-        if base_id.get('repo') != exp_repo or (exp_rev and base_rev != exp_rev):
-            raise ValueError(
-                f'Adapter {adapter_spec!r} requires base {exp_alias!r} ({exp_repo}@{exp_rev[:12] if exp_rev else "any"}), '
-                f'but got {base_spec!r} ({base_id.get("repo") or base_path}@{base_rev[:12] if base_rev else "unknown"}). '
-                'Pass --allow-base-mismatch to override intentionally.'
-            )
-        return
-
-    # 2. Project-exported `adapter_base_identity.json`
+    base_rev = base_id.get('resolved_revision') or base_id.get('revision')
+    adapter_repo = describe_artifact(adapter_spec, adapter_path, kind='tokenizer').get('repo')
+    expected_base = next(
+        (entry['base_model'] for entry in models.values() if entry.get('base_model') and entry['repo'] == adapter_repo),
+        None,
+    )
     ident_path = adapter_path / 'adapter_base_identity.json'
-    if ident_path.is_file():
-        expected = read_json(ident_path)
-        exp_repo = expected.get('repo')
-        exp_rev = expected.get('revision') or expected.get('resolved_revision')
-        if exp_repo:
-            if base_id.get('repo') != exp_repo or (exp_rev and base_rev and base_rev != exp_rev):
-                raise ValueError(
-                    f'Adapter at {adapter_path} expects base {exp_repo}@{exp_rev[:12] if exp_rev else "any"}, '
-                    f'got {base_spec!r} ({base_id.get("repo") or base_path}@{base_rev[:12] if base_rev else "unknown"}).'
-                )
-            return
-        exp_fp = expected.get('fingerprint')
-        if exp_fp and base_id.get('fingerprint') != exp_fp:
-            raise ValueError(
-                f'Adapter at {adapter_path} expects a different local base model fingerprint than {base_spec!r}.'
-            )
-        return
-
-    # 3. Fallback to portable HF repo in `adapter_config.json`
+    expected = read_json(ident_path) if ident_path.is_file() else {}
     cfg_path = adapter_path / 'adapter_config.json'
-    if cfg_path.is_file():
-        cfg_base = read_json(cfg_path).get('base_model_name_or_path')
-        if _looks_like_hf_repo(cfg_base) and base_id.get('repo') and base_id['repo'] != cfg_base:
-            raise ValueError(
-                f'Adapter {adapter_spec!r} declares base_model_name_or_path={cfg_base!r}, '
-                f'which does not match base {base_spec!r} ({base_id["repo"]!r}).'
-            )
+    cfg = read_json(cfg_path) if cfg_path.is_file() else {}
+    cfg_base = cfg.get('base_model_name_or_path')
+    exp_repo = expected.get('repo') or (cfg_base if _looks_like_hf_repo(cfg_base) else None)
+    exp_rev = expected.get('resolved_revision') or expected.get('revision') or cfg.get('revision')
+    exp_fp = expected.get('fingerprint') or {}
+    if expected_base:
+        upstream = models[expected_base]
+        if (exp_repo and exp_repo != upstream['repo']) or (exp_rev and exp_rev != upstream.get('revision')):
+            raise ValueError(f'Adapter {adapter_spec!r} has conflicting base metadata for {expected_base!r}.')
+        exp_repo, exp_rev = upstream['repo'], upstream.get('revision')
+    repo_matches = exp_repo and base_id.get('repo') == exp_repo and (not exp_rev or base_rev == exp_rev)
+    fingerprint_matches = exp_fp.get('weights_sha256') and exp_fp == base_id.get('fingerprint')
+    if fingerprint_matches or (repo_matches and not exp_fp.get('weights_sha256')):
+        return
+    required = f'{exp_repo}@{exp_rev or "any"}' if exp_repo else 'a matching base fingerprint'
+    raise ValueError(
+        f'Adapter {adapter_spec!r} requires base {required}; could not verify selected base {base_spec!r}. '
+        'Pass --allow-base-mismatch to override intentionally.'
+    )

@@ -18,7 +18,7 @@ import os
 import re
 from collections import Counter
 
-GRADER_VERSION = 'final-segment-last-box/math-verify-0.9.0-r2'
+GRADER_VERSION = 'final-segment-last-box/math-verify-0.9.0-r3'
 _BOX = re.compile(r'\\(?:boxed|fbox)\s*\{')
 
 
@@ -124,31 +124,38 @@ def grade_text(text: str, reference, inner_timeout: float = 5.0, strict: bool = 
             distinct = list(dict.fromkeys(boxes))
             if len(distinct) > 1:
                 raw_candidates.append(('multi_box', ', '.join(distinct)))
-        parsed_candidates = []
-        for cand_how, cand_str in raw_candidates:
-            parsed = mv.parse(
-                '\\boxed{' + cand_str + '}', extraction_config=[mv.LatexExtractionConfig()],
-                parsing_timeout=t, raise_on_error=True,
-            )
-            if parsed:
-                parsed_candidates.append((cand_how, cand_str, parsed))
         default_how, default_shown = 'last_box', boxes[-1]
     elif strict:
         return {'status': 'no_answer', 'how': 'missing_box', 'pred': None}
     else:
         tail = segment[-3000:]
-        parsed = mv.parse(
-            tail,
-            extraction_config=[mv.LatexExtractionConfig(boxed_match_priority=0), mv.ExprExtractionConfig()],
-            parsing_timeout=t, raise_on_error=True,
-        )
-        default_how = 'no_box_fallback'
-        default_shown = str(parsed[-1])[:200] if parsed else None
-        parsed_candidates = [(default_how, default_shown, parsed)] if parsed else []
-    if not parsed_candidates:
-        return {'status': 'no_answer', 'how': default_how, 'pred': default_shown}
+        default_how, default_shown = 'no_box_fallback', None
+        raw_candidates = [(default_how, tail)]
     failure = None
-    for cand_how, cand_str, prediction in parsed_candidates:
+    parsed_any = False
+    for cand_how, cand_str in raw_candidates:
+        try:
+            if cand_how == 'no_box_fallback':
+                prediction = mv.parse(
+                    cand_str, extraction_config=[mv.LatexExtractionConfig(boxed_match_priority=0),
+                                                 mv.ExprExtractionConfig()],
+                    parsing_timeout=t, raise_on_error=True,
+                )
+                default_shown = cand_str = str(prediction[-1])[:200] if prediction else None
+            else:
+                prediction = mv.parse(
+                    '\\boxed{' + cand_str + '}', extraction_config=[mv.LatexExtractionConfig()],
+                    parsing_timeout=t, raise_on_error=True,
+                )
+        except TimeoutException:
+            failure = {'status': 'timeout', 'how': 'parse_timeout'}
+            continue
+        except Exception as error:
+            failure = {'status': 'error', 'error': f'{type(error).__name__}: {error}'[:300]}
+            continue
+        if not prediction:
+            continue
+        parsed_any = True
         try:
             if mv.verify(gold, prediction, timeout_seconds=t, raise_on_error=True):
                 return {'status': 'correct', 'how': cand_how, 'pred': (cand_str or '')[:500]}
@@ -158,6 +165,8 @@ def grade_text(text: str, reference, inner_timeout: float = 5.0, strict: bool = 
             failure = {'status': 'error', 'error': f'{type(error).__name__}: {error}'[:300]}
     if failure:
         return failure
+    if not parsed_any:
+        return {'status': 'no_answer', 'how': default_how, 'pred': default_shown}
     return {'status': 'wrong', 'how': default_how, 'pred': (default_shown or '')[:500]}
 
 

@@ -15,10 +15,11 @@ import argparse
 import hashlib
 import os
 import time
+from importlib import metadata
 from pathlib import Path
 
 from math_posttrain.common import (
-    JsonlAppender, gpu_profile, load_config, log, now_iso, read_json, read_jsonl,
+    JsonlAppender, gpu_profile, load_config, lock_directory, log, now_iso, read_json, read_jsonl,
     sha256_file, sha256_json, workspace, write_json, write_jsonl,
 )
 from math_posttrain.formats import IM_END, SYSTEM_PROMPT, prompt_ids
@@ -43,8 +44,6 @@ class VLLMEngine:
     def __init__(self, model_path: Path, max_len: int, seed: int, gpu_memory_utilization: float,
                  max_num_seqs: int, attention_backend: str | None = None):
         os.environ.setdefault('VLLM_USE_FLASHINFER_SAMPLER', '0')
-        if attention_backend:
-            os.environ['VLLM_ATTENTION_BACKEND'] = attention_backend
         from vllm import LLM
 
         self.llm = LLM(
@@ -57,6 +56,7 @@ class VLLMEngine:
             enable_prefix_caching=True,
             seed=seed,
             generation_config='vllm',
+            attention_config={'backend': attention_backend} if attention_backend else None,
         )
         self.max_num_seqs = max_num_seqs
 
@@ -166,7 +166,7 @@ def verify_qwen_tokenizer_compat(prompt_tok, model_tok, sample_prompt_id_lists: 
             checked_ids.add(tid)
             pt = prompt_tok.convert_ids_to_tokens(tid)
             mt = model_tok.convert_ids_to_tokens(tid)
-            if pt != mt:
+            if pt is None or pt != mt:
                 raise ValueError(
                     f'Target model tokenizer disagrees with prompt tokenizer on token id {tid}: '
                     f'prompt={pt!r} vs model={mt!r}. This evaluator requires a Qwen2.5-compatible tokenizer.'
@@ -191,13 +191,18 @@ def main() -> None:
     a = p.parse_args()
 
     cfg = load_config('eval.json')
-    ev = cfg['eval']
     ws = workspace()
     tag = a.tag or _default_tag(a.model)
+    evals_root = Path(a.evals_root) if a.evals_root else ws.evals
+    with lock_directory(evals_root / tag, '.generation.lock', 'generation'):
+        _generate(a, cfg, ws, tag, evals_root)
+
+
+def _generate(a, cfg, ws, tag, evals_root):
+    ev = cfg['eval']
     suite = suite_spec(a.suite, cfg)
     names = a.benchmarks.split(',') if a.benchmarks else list(suite)
     bench_dir = Path(a.bench_dir) if a.bench_dir else ws.benchmarks
-    evals_root = Path(a.evals_root) if a.evals_root else ws.evals
 
     missing = [n for n in names if not (bench_dir / f'{n}.jsonl').is_file()]
     if missing:
@@ -234,17 +239,41 @@ def main() -> None:
         )
         vllm_tok_id = {'engine': 'fake'}
 
-    jobs, answers, plans = [], {}, {}
-    compat_checked = False
+    backend = (a.attention_backend or os.environ.get('VLLM_ATTENTION_BACKEND') or '').strip().upper()
+    backend = None if backend in ('', 'AUTO') else backend
+    profile = gpu_profile() if a.engine == 'vllm' else {}
+    gpu_memory = a.gpu_memory_utilization or profile.get('vllm_gpu_memory_utilization', 0.9)
+    max_num_seqs = a.max_num_seqs or profile.get('vllm_max_num_seqs', 128)
+    execution = {}
+    if a.engine == 'vllm':
+        execution = {
+            'attention_backend': backend,
+            'vllm_version': metadata.version('vllm'),
+            'flashinfer_sampler': os.environ.get('VLLM_USE_FLASHINFER_SAMPLER', '0'),
+            'gpu_memory_utilization': gpu_memory,
+            'max_num_seqs': max_num_seqs,
+            'gpu': {k: profile[k] for k in ('name', 'total_gib', 'capability') if k in profile},
+        }
+
+    prepared = []
     for name in names:
         spec = {**suite[name]} if name in suite else {'n': 1}
-        rows = read_jsonl(bench_dir / f'{name}.jsonl')
+        path = bench_dir / f'{name}.jsonl'
+        rows = read_jsonl(path, tolerate_torn_tail=False)
         if spec.get('limit'):
             rows = rows[:spec['limit']]
-        if not compat_checked and tok is not None and model_tok is not None and rows:
-            sample_ids = [prompt_ids(tok, r['problem']) for r in rows[:3]]
-            verify_qwen_tokenizer_compat(tok, model_tok, sample_ids)
-            compat_checked = True
+        if not rows or len({r['sample_id'] for r in rows}) != len(rows):
+            raise ValueError(f'{path}: expected non-empty benchmark rows with unique sample IDs')
+        encoded = [
+            (row, prompt_ids(tok, row['problem']) if tok is not None else [ord(c) for c in row['problem'][:64]])
+            for row in rows
+        ]
+        prepared.append((name, path, spec, encoded))
+    if model_tok is not None:
+        verify_qwen_tokenizer_compat(tok, model_tok, [ids for _, _, _, rows in prepared for _, ids in rows])
+
+    jobs, answers, plans = [], {}, {}
+    for name, path, spec, rows in prepared:
         max_tokens = spec.get('max_tokens')
         out_dir = evals_root / tag / name
         protocol = {
@@ -253,7 +282,7 @@ def main() -> None:
             'prompt_tokenizer': prompt_tok_id,
             'vllm_tokenizer': vllm_tok_id,
             'benchmark': name,
-            'benchmark_sha256': sha256_file(bench_dir / f'{name}.jsonl'),
+            'benchmark_sha256': sha256_file(path),
             'n': spec['n'],
             'limit': spec.get('limit'),
             'temperature': ev['temperature'],
@@ -264,6 +293,8 @@ def main() -> None:
             'system_prompt': SYSTEM_PROMPT,
             'engine': a.engine,
         }
+        if execution:
+            protocol['execution'] = execution
         id_path = out_dir / 'identity.json'
         raw_path = out_dir / 'raw.jsonl'
         existing = {(r['sample_id'], r['draw']): r for r in read_jsonl(raw_path)}
@@ -290,9 +321,8 @@ def main() -> None:
             write_jsonl(raw_path, list(existing.values()))
         done = set(existing)
         expected = 0
-        for row in rows:
+        for row, ids in rows:
             answers[row['sample_id']] = row['answer']
-            ids = prompt_ids(tok, row['problem']) if tok is not None else [ord(c) for c in row['problem'][:64]]
             budget = max_len - len(ids)
             if max_tokens:
                 budget = min(budget, max_tokens)
@@ -314,17 +344,11 @@ def main() -> None:
     if not jobs:
         log('Nothing to generate; all requested generations already exist')
     else:
-        profile = gpu_profile()
         t0 = time.monotonic()
         if a.engine == 'fake':
             engine = FakeEngine(answers)
         else:
-            engine = VLLMEngine(
-                model_path, max_len, ev['seed'],
-                a.gpu_memory_utilization or profile.get('vllm_gpu_memory_utilization', 0.9),
-                a.max_num_seqs or profile.get('vllm_max_num_seqs', 128),
-                a.attention_backend,
-            )
+            engine = VLLMEngine(model_path, max_len, ev['seed'], gpu_memory, max_num_seqs, backend)
         engine_start_s = time.monotonic() - t0
         writers = {name: JsonlAppender(plan['raw']) for name, plan in plans.items()}
         counters = {'done': 0, 'tokens': 0, 'started': time.monotonic()}

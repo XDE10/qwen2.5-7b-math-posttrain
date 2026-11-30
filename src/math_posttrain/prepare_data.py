@@ -17,7 +17,9 @@ import urllib.request
 from pathlib import Path
 
 from math_posttrain import decontam
-from math_posttrain.common import log, now_iso, sha256_bytes, sha256_file, sha256_json, workspace, write_json, write_jsonl
+from math_posttrain.common import (
+    log, now_iso, sha256_bytes, sha256_file, sha256_json, workspace, write_json, write_jsonl,
+)
 from math_posttrain.formats import ANSWER_TAG, canonical_response
 from math_posttrain.grading import reference_for_s1
 
@@ -29,30 +31,35 @@ BENCHMARKS = {
         'revision': '6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be',
         'file': 'test.jsonl',
         'sha256': '35dc41080a3680858b27fa7e0533d2d547825316fc5dafe5d316f4ccc5a06132',
+        'jsonl_sha256': '63a3cb41174a7e54e564f1ddfd980af52fc0386ff814ec2d4998e6e0ae46ec05',
     },
     'aime24': {
         'repo': 'HuggingFaceH4/aime_2024',
         'revision': '2fe88a2f1091d5048c0f36abc874fb997b3dd99a',
         'file': 'data/train-00000-of-00001.parquet',
         'sha256': '26139847601a5037c237d5928b195e7260ca8074cf4f264b794af42847f79ccf',
+        'jsonl_sha256': '9069a0f93b2e7116ff5f03409e047ce6f6115f763eb4541395857024c37df155',
     },
     'aime25': {
         'repo': 'math-ai/aime25',
         'revision': '563bb8404243c5f09de6ec262f2db674fe5bce9b',
         'file': 'test.jsonl',
         'sha256': 'b4e273c02d3e7fe1b74b59eae768fc8230bfb0f79539890cb56f4361caac0331',
+        'jsonl_sha256': '29c9ca3ae290868bcdeb2f3281fd3055c6e62aa2c1572c8561562d8f4ebfa66e',
     },
     'amc23': {
         'repo': 'math-ai/amc23',
         'revision': '80815d37005feb82cd7f8fbc6901d5d3eff43057',
         'file': 'test-00000-of-00001.parquet',
         'sha256': 'b696e87ba47be4e879a60fd4ef1d4aa522ba78c5ae013c6aff5cc9788a397c5e',
+        'jsonl_sha256': '2dbfde736704ff67139baa8365c55246013ad5af39caa1a989ae4a6a9a437a15',
     },
     'gsm8k': {
         'repo': 'openai/gsm8k',
         'revision': '740312add88f781978c0658806c59bc2815b9866',
         'file': 'main/test-00000-of-00001.parquet',
         'sha256': 'ee7b8da9e381df27b9e3f7758a159ab2bdaa4dbaa910546cbbc47e0cb44e4f59',
+        'jsonl_sha256': 'b31c428526c7f9286cd04d35934b20407193c7d68806b9bc481bfa9bdf7967f7',
     },
 }
 
@@ -131,10 +138,18 @@ def fetch_benchmarks(out_dir: Path | None = None) -> Path:
                 raise RuntimeError('MATH-500 sealed digest mismatch')
         path = out / f'{name}.jsonl'
         write_jsonl(path, rows)
-        manifest['benchmarks'][name] = {**spec, 'rows': len(rows), 'jsonl_sha256': sha256_file(path)}
+        _check_benchmark_cache(path, spec)
+        manifest['benchmarks'][name] = {**spec, 'rows': len(rows)}
         log(f'benchmark {name}: {len(rows)} rows -> {path}')
     write_json(out / 'manifest.json', manifest)
     return out
+
+
+def _check_benchmark_cache(path: Path, spec: dict) -> bytes:
+    data = path.read_bytes()
+    if sha256_bytes(data) != spec['jsonl_sha256']:
+        raise ValueError(f'{path}: normalized benchmark checksum mismatch. Run prepare-data --benchmarks to rebuild.')
+    return data
 
 
 def _ensure_benchmarks(bench_dir: Path) -> dict:
@@ -142,7 +157,12 @@ def _ensure_benchmarks(bench_dir: Path) -> dict:
     if missing:
         log(f'Missing benchmarks ({", ".join(missing)}); downloading pinned benchmarks first...')
         fetch_benchmarks(bench_dir)
-    return decontam.load_benchmarks(bench_dir)
+    benchmarks = {}
+    for name, spec in BENCHMARKS.items():
+        path = bench_dir / f'{name}.jsonl'
+        data = _check_benchmark_cache(path, spec)
+        benchmarks[name] = [(row['sample_id'], row['problem']) for row in _records(data, path.name)]
+    return benchmarks
 
 
 def _parse_meta(value) -> dict:
@@ -193,6 +213,7 @@ def build_sft_dataset(out_path: Path | None = None, bench_dir: Path | None = Non
         'source': S1K_SPEC,
         'rows': len(kept),
         'dropped_contaminated': sorted(drop_ids),
+        'benchmark_sha256s': {name: BENCHMARKS[name]['jsonl_sha256'] for name in benchmarks},
         'sha256': sha256_file(out),
     })
     log(f'Built SFT/QFFT dataset: {len(kept)} clean rows (dropped {len(drop_ids)} flagged) -> {out}')
@@ -301,11 +322,7 @@ def build_rl_pool(out_path: Path | None = None, bench_dir: Path | None = None,
     out = Path(out_path) if out_path else ws.train_data / 'rl_pool.jsonl'
     bdir = Path(bench_dir) if bench_dir else ws.benchmarks
     benchmarks = _ensure_benchmarks(bdir)
-    benchmark_sha256s = {
-        name: sha256_file(bdir / f'{name}.jsonl')
-        for name in sorted(BENCHMARKS)
-        if (bdir / f'{name}.jsonl').is_file()
-    }
+    benchmark_sha256s = {name: BENCHMARKS[name]['jsonl_sha256'] for name in benchmarks}
 
     log(f'Loading {OPENR1_RL_REPO}@{OPENR1_RL_REVISION[:12]} ({OPENR1_RL_SPLIT}) from Hugging Face...')
     ds = datasets.load_dataset(

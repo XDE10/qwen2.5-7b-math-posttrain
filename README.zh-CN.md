@@ -76,6 +76,8 @@ math-posttrain infer --prompt "Find all real values of x such that x^2 - 5x + 6 
 math-posttrain infer --adapter mmr50_lora --prompt "Find the remainder when 2^100 is divided by 7."
 ```
 
+使用本地基座时，适配器需提供匹配的模型指纹或可核验的 Hugging Face 基座身份。只有在自行核对配对后才使用 `--allow-base-mismatch`。合并 LoRA 的 `merge-lora` 也执行同样的校验。
+
 ### 3. 一键评测（自动下载 5 套固定 revision 评测集 + vLLM 生成 + Math-Verify 评分）
 
 ```bash
@@ -95,6 +97,8 @@ MATH_POSTTRAIN_DATA_DIR="$TMP_WS/data" MATH_POSTTRAIN_OUTPUT_DIR="$TMP_WS/output
 math-posttrain score --tags qfft_r1,base --compare qfft_r1:base --per-problem
 ```
 
+评测会用目标 tokenizer 校验所有待评测提示。vLLM 生成会记录执行配置，包括指定的 attention backend。变更执行配置或重跑尚未记录这些字段的旧 vLLM 评测时，请使用新 tag。判分器故障在 `score_failure.json` 中记录，评分会在计算准确率前停止。一键脚本还会检查抽样覆盖。
+
 ### 4. 一键训练（自动从 Hugging Face 拉取公开数据并执行 13-gram 去污）
 
 ```bash
@@ -107,6 +111,8 @@ pip install -r requirements/rl.txt && pip install -e . --no-deps
 bash scripts/run_train_grpo.sh                       # 默认 configs/grpo/mmr_dr50.json
 bash scripts/run_train_grpo.sh grpo/dapo_16k.json    # 或 DAPO-GRPO 配置
 ```
+
+数据准备会在去污前校验评测缓存的哈希。如果缓存损坏，用 `math-posttrain prepare-data --benchmarks` 重建。每次新训练使用空输出目录。用 `--resume` 续跑时保持模型、tokenizer、训练数据和包括 `--max-steps` 在内的实际训练配置一致。每个保存完成的 checkpoint 都会记录运行 ID 和文件清单。续跑没有该记录的旧 checkpoint 时，先核对来源，再加 `--allow-legacy-resume`。
 
 ---
 

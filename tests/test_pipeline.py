@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import importlib
-import shutil
 import subprocess
 import sys
 import types
@@ -282,7 +281,7 @@ def test_score_benchmark_hash_mismatch_and_cache_invalidation(tmp_path):
         assert l3['truncation_rate'] == 1.0
 
 
-def test_require_gradable_rejects_ungradable_and_clears_stale_summary(tmp_path):
+def test_default_score_rejects_ungradable_and_clears_stale_summary(tmp_path):
     class _StubGrader:
         def __init__(self, status: str):
             self.status = status
@@ -305,7 +304,7 @@ def test_require_gradable_rejects_ungradable_and_clears_stale_summary(tmp_path):
     for bad_status in ('timeout', 'error', 'no_reference', 'ref_unparsed'):
         write_json(out_dir / 'summary.json', {'mean_at_n': 1.0})
         with pytest.raises(RuntimeError, match='unscorable'):
-            score.score_one(_StubGrader(bad_status), out_dir, rows, rescore=True, require_gradable=True)
+            score.score_one(_StubGrader(bad_status), out_dir, rows, rescore=True)
         assert not (out_dir / 'summary.json').exists()
         assert (out_dir / 'scored.jsonl').is_file()
         failure = read_json(out_dir / 'score_failure.json')
@@ -333,9 +332,9 @@ def test_generate_rejects_resuming_into_legacy_identity_raw(tmp_path, monkeypatc
         ])
 
 
-def test_run_eval_sh_aligns_custom_dirs_and_rejects_conflicting_flags(tmp_path):
+def test_run_eval_sh_aligns_custom_dirs_and_rejects_conflicting_flags(tmp_path, bash_executable):
     pytest.importorskip('math_verify')
-    bash = shutil.which('bash')
+    bash = bash_executable
     if not bash:
         pytest.skip('bash not available')
 
@@ -369,7 +368,7 @@ def test_run_eval_sh_aligns_custom_dirs_and_rejects_conflicting_flags(tmp_path):
     assert bad.returncode != 0
 
 
-def test_verify_results_ledger_passes_and_rejects_tampering():
+def test_verify_results_ledger_passes_and_rejects_tampering(bash_executable):
     import copy
     from math_posttrain import verify_results
 
@@ -428,7 +427,7 @@ def test_verify_results_ledger_passes_and_rejects_tampering():
         verify_results.verify_ledger(bad_nan)
 
     # Custom MATH_POSTTRAIN_CONFIG_DIR suite resolution in run_eval.sh
-    bash = shutil.which('bash')
+    bash = bash_executable
     if bash:
         pytest.importorskip('math_verify')
         import tempfile
@@ -499,9 +498,9 @@ def test_rl_pool_rejects_duplicate_source_sample_id():
     assert r1 == r2 and s1 == s2 and len(r1) == 1
 
 
-def test_abbreviated_flags_missing_raw_and_per_problem_n_mismatch(tmp_path):
+def test_abbreviated_flags_missing_raw_and_per_problem_n_mismatch(tmp_path, bash_executable):
     pytest.importorskip('math_verify')
-    bash = shutil.which('bash')
+    bash = bash_executable
     bench_dir = tmp_path / 'bench'
     evals_root = tmp_path / 'evals'
     write_jsonl(bench_dir / 'math500.jsonl', [
@@ -634,3 +633,115 @@ def test_generate_qwen_tokenizer_compat_rejects_shuffled_and_wrong_stop_ids():
     shuffled = _Tok({10: 'DIFFERENT', 20: 'world', 151645: '<|im_end|>', 151643: '<|endoftext|>'})
     with pytest.raises(ValueError, match='disagrees with prompt tokenizer'):
         verify_qwen_tokenizer_compat(ptok, shuffled, [[10, 20]])
+
+
+def test_generate_validates_later_prompts_and_binds_backend(tmp_path, monkeypatch):
+    from math_posttrain import generate
+    from math_posttrain.common import lock_directory
+
+    model_path, tokenizer_path = tmp_path / 'model', tmp_path / 'tokenizer'
+    model_path.mkdir()
+    tokenizer_path.mkdir()
+    evals = tmp_path / 'evals'
+    vocab = {151643: '<|endoftext|>', 151645: '<|im_end|>'}
+
+    class Tokenizer:
+        def __init__(self, mismatched=False):
+            self.mismatched = mismatched
+
+        def __len__(self):
+            return 152000
+
+        def convert_tokens_to_ids(self, token):
+            return next(key for key, name in vocab.items() if token == name)
+
+        def convert_ids_to_tokens(self, token_id):
+            return 'wrong token' if self.mismatched and token_id == 99 else vocab.get(token_id, str(token_id))
+
+    target = Tokenizer(mismatched=True)
+    transformers = types.SimpleNamespace(AutoTokenizer=types.SimpleNamespace(
+        from_pretrained=lambda p: target if p == model_path else Tokenizer(),
+    ))
+    monkeypatch.setitem(sys.modules, 'transformers', transformers)
+    monkeypatch.setattr(generate, 'resolve_model', lambda spec: model_path)
+    monkeypatch.setattr(generate, 'resolve_tokenizer', lambda spec: tokenizer_path)
+    monkeypatch.setattr(generate, 'prompt_ids', lambda tokenizer, problem: [int(problem)])
+    monkeypatch.setattr(generate.metadata, 'version', lambda name: '0.33.0')
+    monkeypatch.setattr(generate, 'gpu_profile', lambda: {})
+    for name, tokens in [('math500', [1, 2, 3]), ('aime24', [4, 5, 6, 99])]:
+        write_jsonl(tmp_path / f'{name}.jsonl', [
+            {'sample_id': f'{name}/{t}', 'problem': str(t), 'answer': '4'} for t in tokens
+        ])
+    args = [
+        'generate', '--model', 'base', '--tag', 'target', '--suite', 'smoke',
+        '--bench-dir', str(tmp_path), '--evals-root', str(evals),
+    ]
+    monkeypatch.setattr(sys, 'argv', args)
+    with pytest.raises(ValueError, match='token id 99'):
+        generate.main()
+    assert not (evals / 'target' / 'math500' / 'identity.json').exists()
+
+    target.mismatched = False
+    calls = []
+
+    class Engine:
+        def __init__(self, model_path, max_len, seed, memory, max_num_seqs, backend):
+            calls.append(backend)
+
+        def run(self, jobs, temperature, top_p, on_finish):
+            for job in jobs:
+                on_finish(job, generate.FakeEngine._Out(r'\boxed{4}', 1))
+
+    monkeypatch.setattr(generate, 'VLLMEngine', Engine)
+    monkeypatch.setattr(sys, 'argv', args + ['--attention-backend', 'flash_attn'])
+    generate.main()
+    with lock_directory(evals / 'target', '.generation.lock', 'generation'):
+        with pytest.raises(RuntimeError, match='another generation process'):
+            generate.main()
+    raw = evals / 'target' / 'math500' / 'raw.jsonl'
+    partial = read_jsonl(raw)[:-1]
+    write_jsonl(raw, partial)
+    monkeypatch.setattr(sys, 'argv', args + ['--attention-backend', 'TRITON_ATTN'])
+    with pytest.raises(RuntimeError, match='protocol differs'):
+        generate.main()
+    assert read_jsonl(raw) == partial
+    assert calls == ['FLASH_ATTN']
+
+
+def test_grade_checks_last_box_before_parsing_multi_box(monkeypatch):
+    pytest.importorskip('math_verify')
+    from math_verify.errors import TimeoutException
+
+    class Verifier:
+        LatexExtractionConfig = staticmethod(dict)
+
+        def parse(self, text, **kwargs):
+            if text == r'\boxed{5, 4}':
+                raise TimeoutException()
+            return [text]
+
+        def verify(self, gold, prediction, **kwargs):
+            return gold == prediction
+
+    monkeypatch.setattr(grading, '_math_verify', Verifier)
+    response = formats.ANSWER_SEP + r'\boxed{5} then \boxed{4}'
+    assert grading.grade_text(response, '4') == {'status': 'correct', 'how': 'last_box', 'pred': '4'}
+    assert grading.grade_text(response, '7') == {'status': 'timeout', 'how': 'parse_timeout'}
+
+
+def test_decontamination_refuses_empty_or_modified_benchmark_cache(tmp_path, monkeypatch):
+    for name in prepare_data.BENCHMARKS:
+        (tmp_path / f'{name}.jsonl').touch()
+    with pytest.raises(ValueError, match='normalized benchmark checksum mismatch'):
+        prepare_data._ensure_benchmarks(tmp_path)
+
+    specs = {}
+    for name, spec in prepare_data.BENCHMARKS.items():
+        path = tmp_path / f'{name}.jsonl'
+        write_jsonl(path, [{'sample_id': f'{name}/0', 'problem': '2+2', 'answer': '4'}])
+        specs[name] = {**spec, 'jsonl_sha256': sha256_file(path)}
+    monkeypatch.setattr(prepare_data, 'BENCHMARKS', specs)
+    assert len(prepare_data._ensure_benchmarks(tmp_path)) == 5
+    write_jsonl(tmp_path / 'math500.jsonl', [{'sample_id': 'math500/0', 'problem': '2+2', 'answer': '5'}])
+    with pytest.raises(ValueError, match='math500.jsonl'):
+        prepare_data._ensure_benchmarks(tmp_path)

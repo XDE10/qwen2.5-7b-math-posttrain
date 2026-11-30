@@ -128,23 +128,22 @@ def score_one(grader: Grader, out_dir: Path, rows: dict, *, benchmark_sha256: st
     how_counts = dict(sorted(Counter(r.get('how') or 'none' for r in records).items()))
     summary_path = out_dir / 'summary.json'
     failure_path = out_dir / 'score_failure.json'
-    if require_gradable:
-        ungradable = [row for row in records if row['status'] not in GRADABLE_STATUSES]
-        if ungradable:
-            summary_path.unlink(missing_ok=True)
-            write_json(failure_path, {
-                'failed': now_iso(),
-                'grader': GRADER_VERSION,
-                'strict': bool(strict),
-                'ungradable_count': len(ungradable),
-                'status_counts': status_counts,
-                'how_counts': how_counts,
-                'sample_failures': [
-                    {'sample_id': r['sample_id'], 'draw': r['draw'], 'status': r['status'], 'how': r.get('how')}
-                    for r in ungradable[:20]
-                ],
-            })
-            raise RuntimeError(f'{out_dir}: {len(ungradable)} unscorable generations (status_counts={status_counts})')
+    ungradable = [row for row in records if row['status'] not in GRADABLE_STATUSES]
+    if ungradable:
+        summary_path.unlink(missing_ok=True)
+        write_json(failure_path, {
+            'failed': now_iso(),
+            'grader': GRADER_VERSION,
+            'strict': bool(strict),
+            'ungradable_count': len(ungradable),
+            'status_counts': status_counts,
+            'how_counts': how_counts,
+            'sample_failures': [
+                {'sample_id': r['sample_id'], 'draw': r['draw'], 'status': r['status'], 'how': r.get('how')}
+                for r in ungradable[:20]
+            ],
+        })
+        raise RuntimeError(f'{out_dir}: {len(ungradable)} unscorable generations (status_counts={status_counts})')
     failure_path.unlink(missing_ok=True)
 
     by_problem = {}
@@ -158,7 +157,8 @@ def score_one(grader: Grader, out_dir: Path, rows: dict, *, benchmark_sha256: st
 
     protocol_summary = {
         k: protocol.get(k)
-        for k in ('temperature', 'top_p', 'seed', 'max_model_len', 'max_tokens_cap', 'engine', 'prompt_tokenizer')
+        for k in ('temperature', 'top_p', 'seed', 'max_model_len', 'max_tokens_cap', 'engine',
+                  'prompt_tokenizer', 'execution')
         if k in protocol
     }
     if 'system_prompt' in protocol:
@@ -214,7 +214,8 @@ def main() -> None:
     p.add_argument('--compare', action='append', default=[], help='Paired comparison `A:B` (repeatable)')
     p.add_argument('--per-problem', action='store_true', help='Export per-problem scores for --compare')
     p.add_argument('--rescore', action='store_true')
-    p.add_argument('--require-gradable', action='store_true')
+    p.add_argument('--require-gradable', action='store_true',
+                   help='Also enforce complete draw coverage for legacy or explicitly requested evaluations')
     p.add_argument('--strict', action='store_true', help='Require explicit answer tag and \\boxed{} in final segment')
     p.add_argument('--workers', type=int)
     a = p.parse_args()
@@ -290,10 +291,13 @@ def main() -> None:
             notes.append('legacy_identity: protocol unverified')
         lp_sum = ls.get('protocol_summary') or {}
         rp_sum = rs.get('protocol_summary') or {}
+        if any(p.get('engine') == 'vllm' and 'execution' not in p for p in (lp_sum, rp_sum)):
+            unverified = True
+            notes.append('vLLM execution settings missing from legacy protocol')
         for field in ('temperature', 'top_p', 'seed', 'max_model_len', 'max_tokens_cap',
-                      'system_prompt_sha256', 'prompt_tokenizer', 'engine'):
+                      'system_prompt_sha256', 'prompt_tokenizer', 'engine', 'execution'):
             if field in lp_sum and field in rp_sum and lp_sum[field] != rp_sum[field]:
-                if field in ('prompt_tokenizer', 'system_prompt_sha256'):
+                if field in ('prompt_tokenizer', 'system_prompt_sha256', 'execution'):
                     notes.append(f'{field} differs')
                 else:
                     notes.append(f'{field} differs ({left}={lp_sum[field]}, {right}={rp_sum[field]})')

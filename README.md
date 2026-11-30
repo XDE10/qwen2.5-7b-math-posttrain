@@ -76,6 +76,8 @@ math-posttrain infer --prompt "Find all real values of x such that x^2 - 5x + 6 
 math-posttrain infer --adapter mmr50_lora --prompt "Find the remainder when 2^100 is divided by 7."
 ```
 
+For a local base, the adapter must carry a matching model fingerprint or a verifiable Hugging Face base identity. Use `--allow-base-mismatch` only when you have independently checked the pair. The same check applies to `merge-lora`.
+
 ### 3. One-Click Evaluation (Auto-Fetch Benchmarks + vLLM 32K + Math-Verify)
 
 ```bash
@@ -95,6 +97,8 @@ MATH_POSTTRAIN_DATA_DIR="$TMP_WS/data" MATH_POSTTRAIN_OUTPUT_DIR="$TMP_WS/output
 math-posttrain score --tags qfft_r1,base --compare qfft_r1:base --per-problem
 ```
 
+All evaluated prompts are checked against the target tokenizer. vLLM generation records its execution settings, including the requested attention backend. Use a new tag when those settings change or when continuing a vLLM run whose saved identity predates these fields. Scoring reports unresolved verifier failures in `score_failure.json` and stops before computing accuracy. The one-click wrapper also checks draw coverage.
+
 ### 4. One-Click Single-GPU Training (Auto-Fetch & 13-Gram Decontaminate Data)
 
 ```bash
@@ -107,6 +111,8 @@ pip install -r requirements/rl.txt && pip install -e . --no-deps
 bash scripts/run_train_grpo.sh                       # default: configs/grpo/mmr_dr50.json
 bash scripts/run_train_grpo.sh grpo/dapo_16k.json    # or DAPO-GRPO config
 ```
+
+Data preparation verifies cached benchmark checksums before decontamination. Rebuild a damaged cache with `math-posttrain prepare-data --benchmarks`. Start each new training run in an empty output directory. For `--resume`, keep the model, tokenizer, data and effective training settings, including `--max-steps`, the same. Each completed checkpoint records its run ID and saved files. For an older checkpoint without this record, check its provenance before adding `--allow-legacy-resume`.
 
 ---
 

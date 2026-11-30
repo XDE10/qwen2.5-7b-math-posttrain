@@ -10,6 +10,7 @@ import json
 import os
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -74,6 +75,24 @@ def log(*parts) -> None:
 
 def read_json(path):
     return json.loads(Path(path).read_text(encoding='utf-8-sig'))
+
+
+@contextmanager
+def lock_directory(path: Path, lock_name: str, activity: str):
+    """Hold an OS lock until the writer exits, including on process failure."""
+    path.mkdir(parents=True, exist_ok=True)
+    with (path / lock_name).open('a+b') as lock:
+        lock.seek(0)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError(f'{path}: another {activity} process holds the output directory') from exc
+        yield
 
 
 def _replace_with_retry(tmp: Path, path: Path) -> None:

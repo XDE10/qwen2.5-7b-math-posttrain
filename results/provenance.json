@@ -63,8 +63,8 @@
   },
   "grading_and_recovery_notes": {
     "historical_eval_grader": "v93-final-segment-last-box/math-verify-0.9.0 (and -timeout-status)",
-    "current_repo_grader": "final-segment-last-box/math-verify-0.9.0-r2",
-    "policy_summary": "Extracts text after the last `<|im_start|>answer` or `</think>` (falling back to full text for plain Instruct models without either tag); grades the last `\\boxed{}` first, tries comma-joined distinct boxes for multi-answer questions (`how='multi_box'` in r2), and falls back to Math-Verify tail extraction (`no_box_fallback`) when no box exists.",
+    "current_repo_grader": "final-segment-last-box/math-verify-0.9.0-r3",
+    "policy_summary": "Extracts text after the last `<|im_start|>answer` or `</think>` (falling back to full text for plain Instruct models without either tag). It verifies the last `\\boxed{}` before parsing any comma-joined fallback (`how='multi_box'`), and uses Math-Verify tail extraction (`no_box_fallback`) when no box exists. Scoring stops before aggregation if grader failures remain.",
     "historical_timeout_recovery_candidate": {
       "source": "experiments/qfft_v93/configs/grpo/r1_mmr_dr150_scoring_recovery.json (at commit 85f98e3)",
       "target": "qfft_r1_16k_b8_restart_v93 / aime25 / aime25/25 draw 10",

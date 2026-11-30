@@ -14,12 +14,15 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from math_posttrain.common import (
-    JsonlAppender, latest_checkpoint, load_config, log, now_iso, read_json, read_jsonl, sha256_file, workspace,
+    JsonlAppender, load_config, log, now_iso, read_jsonl, sha256_file, workspace,
     write_json,
 )
 from math_posttrain.formats import messages
 from math_posttrain.grading import Grader, last_box_without_final_tag
 from math_posttrain.models import describe_artifact, resolve_model, sanitize_adapter_export
+from math_posttrain.training_run import (
+    CHECKPOINT_IDENTITY, bind_run, check_resume, checkpoint_binding_callback, select_checkpoint, training_lock,
+)
 
 
 class FinalAnswerReward:
@@ -182,7 +185,7 @@ _RL_IDENTITY_CFG_KEYS = (
     'max_steps', 'num_generations', 'per_device_train_batch_size', 'gradient_accumulation_steps',
     'max_prompt_tokens', 'max_completion_length', 'temperature', 'top_p', 'beta', 'epsilon',
     'epsilon_high', 'scale_rewards', 'mask_truncated_completions', 'vllm_importance_sampling_mode',
-    'last_box_fallback', 'optim', 'lora', 'mmr_dr_grpo', 'seed',
+    'last_box_fallback', 'optim', 'lora', 'mmr_dr_grpo', 'seed', 'vllm', 'reward_workers',
 )
 
 
@@ -217,37 +220,6 @@ def validate_dapo_prompt_lengths(tokenizer, pool: list[dict], max_prompt_tokens:
         )
 
 
-def _check_or_write_rl_identity(out_dir: Path, identity: dict, *, resume: bool, phase: str) -> bool:
-    """Verify run identity on --resume (before overwriting anything) or write on fresh start.
-
-    Returns True when resuming a legacy checkpoint directory that lacks `run_identity.json`.
-    """
-    id_path = out_dir / 'run_identity.json'
-    if resume:
-        if not id_path.is_file():
-            if phase == 'post_model':
-                log(f'WARNING: {out_dir}: legacy_run_identity (prior checkpoint identity unverified on --resume)')
-                write_json(out_dir / 'legacy_resume_note.json', {
-                    'resumed': now_iso(),
-                    'legacy_run_identity': True,
-                    'note': 'Resumed from checkpoint directory without prior run_identity.json; prior stage unverified.',
-                    'current_identity': identity,
-                })
-            return True
-        prev = read_json(id_path).get('identity', {})
-        keys = ('kind', 'pool_sha256', 'config') if phase == 'pre_model' else ('kind', 'pool_sha256', 'config', 'init_model')
-        mismatches = [k for k in keys if prev.get(k) != identity.get(k)]
-        if mismatches:
-            raise RuntimeError(
-                f'{id_path}: --resume identity mismatch on {", ".join(mismatches)}; '
-                'use matching model/pool/config or a new --out directory'
-            )
-        return False
-    if phase == 'post_model':
-        write_json(id_path, {'identity': identity, 'updated': now_iso()})
-    return False
-
-
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--config', default='grpo/mmr_dr50.json', help='Config path under configs/ or filesystem')
@@ -257,35 +229,41 @@ def main() -> None:
     p.add_argument('--max-steps', type=int, help='Override total RL optimizer steps')
     p.add_argument('--resume', action='store_true', help='Resume from the latest checkpoint in output dir')
     p.add_argument('--no-merge', action='store_true', help='Export LoRA adapter only without merging into base')
+    p.add_argument('--allow-legacy-resume', action='store_true',
+                   help='Accept a pre-binding checkpoint after independently checking its provenance')
     p.add_argument('--smoke', action='store_true', help='CPU/fp32 plumbing test without vLLM')
     a = p.parse_args()
+    if a.allow_legacy_resume and not a.resume:
+        p.error('--allow-legacy-resume requires --resume')
 
     cfg = load_config(a.config)
     ws = workspace()
     run_name = cfg['run_name']
     out_dir = Path(a.out) if a.out else ws.runs / run_name
-    resume_ckpt = None
-    if a.resume:
-        resume_ckpt = latest_checkpoint(out_dir)
-        if resume_ckpt is None:
-            raise FileNotFoundError(
-                f'--resume requested, but no checkpoint-* directory exists under {out_dir}'
-            )
+    with training_lock(out_dir):
+        _run(a, cfg, ws, out_dir)
+
+
+def _run(a, cfg, ws, out_dir):
+    run_name = cfg['run_name']
+    checkpoint = select_checkpoint(out_dir, resume=a.resume)
 
     pool_path = Path(a.pool) if a.pool else ws.data_dir / cfg['pool_file']
     pool = load_pool(pool_path)
     pool_sha = sha256_file(pool_path)
     pre_identity = build_rl_run_identity(cfg, pool_sha, max_steps_override=a.max_steps)
-    _check_or_write_rl_identity(out_dir, pre_identity, resume=a.resume, phase='pre_model')
+    pre_identity['smoke'] = a.smoke
+    check_resume(out_dir, checkpoint, pre_identity, allow_legacy=a.allow_legacy_resume)
 
     model_spec = a.model or cfg['init_model']
     model_path = resolve_model(model_spec)
-    init_model_id = describe_artifact(model_spec, model_path, kind='model')
-    full_identity = build_rl_run_identity(
-        cfg, pool_sha, init_model_identity=init_model_id, max_steps_override=a.max_steps,
-    )
-    out_dir.mkdir(parents=True, exist_ok=True)
-    legacy_resume = _check_or_write_rl_identity(out_dir, full_identity, resume=a.resume, phase='post_model')
+    full_identity = {
+        **pre_identity,
+        'init_model': describe_artifact(model_spec, model_path, kind='model'),
+        'tokenizer': describe_artifact(model_spec, model_path, kind='tokenizer'),
+    }
+    previous = check_resume(out_dir, checkpoint, full_identity, allow_legacy=a.allow_legacy_resume)
+    legacy_resume = checkpoint is not None and not (checkpoint / CHECKPOINT_IDENTITY).is_file()
 
     import torch
     from datasets import Dataset
@@ -324,6 +302,7 @@ def main() -> None:
         target_modules=lora['target_modules'], task_type='CAUSAL_LM',
     )
 
+    record = bind_run(out_dir, checkpoint, full_identity, previous)
     journal = JsonlAppender(out_dir / 'reward_status.jsonl')
     grading_ctx = nullcontext() if mmr_cfg else Grader(workers=cfg.get('reward_workers', 4))
     t0 = time.monotonic()
@@ -344,12 +323,13 @@ def main() -> None:
             train_dataset=dataset,
             processing_class=tok,
             peft_config=peft_config,
+            callbacks=[checkpoint_binding_callback(record)],
             **extra,
         )
         if mmr_cfg:
             reward.eos.update(trainer.eos_token_ids)
         try:
-            trainer.train(resume_from_checkpoint=resume_ckpt)
+            trainer.train(resume_from_checkpoint=str(checkpoint) if checkpoint else None)
         finally:
             journal.close()
 

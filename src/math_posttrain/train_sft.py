@@ -17,11 +17,14 @@ import time
 from pathlib import Path
 
 from math_posttrain.common import (
-    get_config_dir, latest_checkpoint, load_config, log, now_iso, read_json, read_jsonl, sha256_file, workspace,
+    get_config_dir, load_config, log, now_iso, read_jsonl, sha256_file, workspace,
     write_json,
 )
 from math_posttrain.formats import IGNORE_INDEX, encode
 from math_posttrain.models import describe_artifact, dtype_kwarg, resolve_model
+from math_posttrain.training_run import (
+    CHECKPOINT_IDENTITY, bind_run, check_resume, checkpoint_binding_callback, select_checkpoint, training_lock,
+)
 
 
 class Collator:
@@ -90,7 +93,7 @@ def build_training_args(cfg: dict, out_dir: Path, rows: int, *, smoke: bool, max
 _SFT_IDENTITY_CFG_KEYS = (
     'format', 'max_length', 'truncate', 'num_train_epochs', 'learning_rate', 'warmup_fraction',
     'lr_scheduler_type', 'per_device_train_batch_size', 'gradient_accumulation_steps',
-    'weight_decay', 'adam_beta1', 'adam_beta2', 'max_grad_norm', 'seed', 'liger',
+    'weight_decay', 'adam_beta1', 'adam_beta2', 'max_grad_norm', 'seed', 'liger', 'attn_implementation', 'deepspeed',
 )
 
 
@@ -108,33 +111,6 @@ def build_sft_run_identity(cfg: dict, data_sha256: str, init_model_identity: dic
     return ident
 
 
-def _check_or_write_sft_identity(out_dir: Path, identity: dict, *, resume: bool, phase: str) -> bool:
-    id_path = out_dir / 'run_identity.json'
-    if resume:
-        if not id_path.is_file():
-            if phase == 'post_model':
-                log(f'WARNING: {out_dir}: legacy_run_identity (prior checkpoint identity unverified on --resume)')
-                write_json(out_dir / 'legacy_resume_note.json', {
-                    'resumed': now_iso(),
-                    'legacy_run_identity': True,
-                    'note': 'Resumed from checkpoint directory without prior run_identity.json; prior stage unverified.',
-                    'current_identity': identity,
-                })
-            return True
-        prev = read_json(id_path).get('identity', {})
-        keys = ('kind', 'data_sha256', 'config') if phase == 'pre_model' else ('kind', 'data_sha256', 'config', 'init_model')
-        mismatches = [k for k in keys if prev.get(k) != identity.get(k)]
-        if mismatches:
-            raise RuntimeError(
-                f'{id_path}: --resume identity mismatch on {", ".join(mismatches)}; '
-                'use matching model/data/config or a new --out directory'
-            )
-        return False
-    if phase == 'post_model':
-        write_json(id_path, {'identity': identity, 'updated': now_iso()})
-    return False
-
-
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--config', default='train/qfft_r1.json', help='Config path under configs/ or filesystem')
@@ -143,20 +119,24 @@ def main() -> None:
     p.add_argument('--out', help='Override output directory (default: outputs/runs/<run_name>)')
     p.add_argument('--max-steps', type=int, help='Override total optimizer steps')
     p.add_argument('--resume', action='store_true', help='Resume from the latest checkpoint in output dir')
+    p.add_argument('--allow-legacy-resume', action='store_true',
+                   help='Accept a pre-binding checkpoint after independently checking its provenance')
     p.add_argument('--smoke', action='store_true', help='CPU/fp32 plumbing test without DeepSpeed/Liger')
     a = p.parse_args()
+    if a.allow_legacy_resume and not a.resume:
+        p.error('--allow-legacy-resume requires --resume')
 
     cfg = load_config(a.config)
     ws = workspace()
     run_name = cfg['run_name']
     out_dir = Path(a.out) if a.out else ws.runs / run_name
-    resume_ckpt = None
-    if a.resume:
-        resume_ckpt = latest_checkpoint(out_dir)
-        if resume_ckpt is None:
-            raise FileNotFoundError(
-                f'--resume requested, but no checkpoint-* directory exists under {out_dir}'
-            )
+    with training_lock(out_dir):
+        _run(a, cfg, ws, out_dir)
+
+
+def _run(a, cfg, ws, out_dir):
+    run_name = cfg['run_name']
+    checkpoint = select_checkpoint(out_dir, resume=a.resume)
 
     data_path = Path(a.data) if a.data else ws.data_dir / cfg['data']
     if not data_path.is_file():
@@ -166,17 +146,21 @@ def main() -> None:
 
     data_sha = sha256_file(data_path)
     pre_identity = build_sft_run_identity(cfg, data_sha, max_steps_override=a.max_steps)
-    _check_or_write_sft_identity(out_dir, pre_identity, resume=a.resume, phase='pre_model')
+    pre_identity['smoke'] = a.smoke
+    if not a.smoke and cfg.get('deepspeed'):
+        pre_identity['deepspeed_sha256'] = sha256_file(get_config_dir() / cfg['deepspeed'])
+    check_resume(out_dir, checkpoint, pre_identity, allow_legacy=a.allow_legacy_resume)
 
     rows = sorted(read_jsonl(data_path), key=lambda r: r.get('index', 0))
     model_spec = a.model or cfg.get('init_model', 'base')
     model_path = resolve_model(model_spec)
-    init_model_id = describe_artifact(model_spec, model_path, kind='model')
-    full_identity = build_sft_run_identity(
-        cfg, data_sha, init_model_identity=init_model_id, max_steps_override=a.max_steps,
-    )
-    out_dir.mkdir(parents=True, exist_ok=True)
-    legacy_resume = _check_or_write_sft_identity(out_dir, full_identity, resume=a.resume, phase='post_model')
+    full_identity = {
+        **pre_identity,
+        'init_model': describe_artifact(model_spec, model_path, kind='model'),
+        'tokenizer': describe_artifact(model_spec, model_path, kind='tokenizer'),
+    }
+    previous = check_resume(out_dir, checkpoint, full_identity, allow_legacy=a.allow_legacy_resume)
+    legacy_resume = checkpoint is not None and not (checkpoint / CHECKPOINT_IDENTITY).is_file()
 
     import torch
     from torch.utils.data import Dataset
@@ -218,14 +202,16 @@ def main() -> None:
         def __getitem__(self, i):
             return encoded[i]
 
+    record = bind_run(out_dir, checkpoint, full_identity, previous)
     trainer = Trainer(
         model=model,
         args=args,
         train_dataset=_Rows(),
         data_collator=Collator(tok.pad_token_id),
+        callbacks=[checkpoint_binding_callback(record)],
     )
     t0 = time.monotonic()
-    result = trainer.train(resume_from_checkpoint=resume_ckpt)
+    result = trainer.train(resume_from_checkpoint=str(checkpoint) if checkpoint else None)
 
     # Restore KV-cache for fast downstream inference before exporting final weights.
     model.config.use_cache = True

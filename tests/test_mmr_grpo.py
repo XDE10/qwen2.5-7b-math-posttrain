@@ -187,14 +187,6 @@ def test_training_resume_identity_mismatch_and_legacy_compat(tmp_path, monkeypat
     with pytest.raises(RuntimeError, match='identity mismatch'):
         grpo.main()
 
-    # Legacy dir without run_identity.json warns and writes legacy_resume_note.json without back-signing
-    legacy_dir = tmp_path / 'legacy_rl'
-    legacy_dir.mkdir()
-    is_legacy = grpo._check_or_write_rl_identity(legacy_dir, {'kind': 'grpo'}, resume=True, phase='post_model')
-    assert is_legacy is True
-    assert not (legacy_dir / 'run_identity.json').exists()
-    assert read_json(legacy_dir / 'legacy_resume_note.json')['legacy_run_identity'] is True
-
 
 def test_lora_portable_export_and_base_mismatch_guard(tmp_path):
     from math_posttrain.common import read_json, write_json
@@ -223,12 +215,84 @@ def test_lora_portable_export_and_base_mismatch_guard(tmp_path):
     verify_adapter_base('base', base_b, 'mmr50_lora', adapter_dir, allow_mismatch=True)
 
     # Local exported adapter rejects mismatched base
-    with pytest.raises(ValueError, match='expects base'):
+    with pytest.raises(ValueError, match='requires base'):
         verify_adapter_base('base', base_b, str(adapter_dir), adapter_dir)
 
+    # A copied base is verifiable by content, but a bare local directory or an
+    # unrelated model must not fall through when the adapter declares an HF base.
+    copied_base = tmp_path / 'copied'
+    copied_base.mkdir()
+    for name in ('config.json', 'model.safetensors'):
+        (copied_base / name).write_bytes((base_a / name).read_bytes())
+    verify_adapter_base(str(copied_base), copied_base, str(adapter_dir), adapter_dir)
+    (copied_base / 'model.safetensors').write_bytes(b'XXXX')
+    with pytest.raises(ValueError, match='could not verify'):
+        verify_adapter_base(str(copied_base), copied_base, str(adapter_dir), adapter_dir)
 
-def test_dapo_prompt_length_guard_and_train_wrappers_skip_prepare(tmp_path):
-    import shutil
+    (adapter_dir / 'adapter_base_identity.json').unlink()
+    with pytest.raises(ValueError, match='could not verify'):
+        verify_adapter_base(str(copied_base), copied_base, str(adapter_dir), adapter_dir)
+    verify_adapter_base(str(copied_base), copied_base, str(adapter_dir), adapter_dir, allow_mismatch=True)
+    verify_adapter_base(str(base_a), base_a, str(adapter_dir), adapter_dir)
+
+
+def test_checkpoint_binding_rejects_foreign_incomplete_and_config_drift(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from math_posttrain.common import write_json
+    from math_posttrain.training_run import (
+        CHECKPOINT_IDENTITY, bind_run, check_resume, checkpoint_binding_callback, select_checkpoint, training_lock,
+    )
+
+    monkeypatch.setitem(__import__('sys').modules, 'transformers', SimpleNamespace(TrainerCallback=object))
+    identity = {'kind': 'sft', 'max_steps_override': 3, 'tokenizer': {'files_sha256': {'tokenizer.json': 'old'}}}
+    one, two = tmp_path / 'one', tmp_path / 'two'
+    for out in (one, two):
+        with training_lock(out):
+            with pytest.raises(RuntimeError, match='another training process'):
+                with training_lock(out):
+                    pytest.fail('same training directory was locked twice')
+            assert select_checkpoint(out, resume=False) is None
+            record = bind_run(out, None, identity, None)
+            checkpoint = out / 'checkpoint-3'
+            write_json(checkpoint / 'trainer_state.json', {'global_step': 3})
+            (checkpoint / 'optimizer.pt').write_bytes(b'state')
+            callback = checkpoint_binding_callback(record)
+            callback.on_save(SimpleNamespace(output_dir=out),
+                             SimpleNamespace(global_step=3, is_world_process_zero=True), None)
+            assert check_resume(out, select_checkpoint(out, resume=True), identity, allow_legacy=False) == record
+
+    with pytest.raises(FileExistsError, match='training output is not empty'):
+        select_checkpoint(one, resume=False)
+    checkpoint = one / 'checkpoint-3'
+    for key, changed in [('max_steps_override', 6), ('tokenizer', {'files_sha256': {'tokenizer.json': 'new'}})]:
+        with pytest.raises(RuntimeError, match=key):
+            check_resume(one, checkpoint, {**identity, key: changed}, allow_legacy=False)
+    (checkpoint / 'optimizer.pt').write_bytes(b'')
+    with pytest.raises(RuntimeError, match='missing or truncated'):
+        check_resume(one, checkpoint, identity, allow_legacy=False)
+    (checkpoint / CHECKPOINT_IDENTITY).write_bytes((two / 'checkpoint-3' / CHECKPOINT_IDENTITY).read_bytes())
+    with pytest.raises(RuntimeError, match='does not match this run'):
+        check_resume(one, checkpoint, identity, allow_legacy=True)
+    (checkpoint / CHECKPOINT_IDENTITY).unlink()
+    with pytest.raises(RuntimeError, match='no completed run binding'):
+        check_resume(one, checkpoint, identity, allow_legacy=True)
+
+    legacy = tmp_path / 'legacy'
+    old_checkpoint = legacy / 'checkpoint-9'
+    write_json(old_checkpoint / 'trainer_state.json', {'global_step': 9})
+    with pytest.raises(RuntimeError, match='allow-legacy-resume'):
+        check_resume(legacy, old_checkpoint, identity, allow_legacy=False)
+    previous = check_resume(legacy, old_checkpoint, identity, allow_legacy=True)
+    migrated = bind_run(legacy, old_checkpoint, identity, previous)
+    assert migrated['legacy_checkpoint'] == old_checkpoint.name
+    assert not (old_checkpoint / CHECKPOINT_IDENTITY).exists()
+    (old_checkpoint / 'trainer_state.json').unlink()
+    with pytest.raises(RuntimeError, match='inconsistent Trainer state'):
+        check_resume(legacy, old_checkpoint, identity, allow_legacy=True)
+
+
+def test_dapo_prompt_length_guard_and_train_wrappers_skip_prepare(tmp_path, bash_executable):
     import subprocess
     from math_posttrain.common import ROOT
     from math_posttrain.grpo import validate_dapo_prompt_lengths
@@ -241,7 +305,7 @@ def test_dapo_prompt_length_guard_and_train_wrappers_skip_prepare(tmp_path):
     with pytest.raises(ValueError, match='exceed max_prompt_tokens=10'):
         validate_dapo_prompt_lengths(_Tok(), [{'sample_id': 'long/0', 'question': 'x' * 25}], max_prompt_tokens=10)
 
-    bash = shutil.which('bash')
+    bash = bash_executable
     if bash:
         env = dict(**__import__('os').environ, PYTHON='echo', MATH_POSTTRAIN_DATA_DIR=str(tmp_path / 'empty_data'))
         for script, extra in (
