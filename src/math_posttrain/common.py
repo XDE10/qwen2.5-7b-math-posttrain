@@ -8,6 +8,8 @@ import copy
 import hashlib
 import json
 import os
+import stat
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -106,29 +108,67 @@ def _replace_with_retry(tmp: Path, path: Path) -> None:
             time.sleep(0.1 * (attempt + 1))
 
 
-def write_json(path, value) -> None:
-    """Atomic write: temp file in the same directory, fsync, then replace."""
+def _regular_output_state(path: Path) -> os.stat_result | None:
+    """Return lstat state for a safe output file, rejecting links and special files."""
+    try:
+        state = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(state.st_mode) or state.st_nlink != 1:
+        raise RuntimeError(f'{path}: output path must be a single-link regular file')
+    return state
+
+
+@contextmanager
+def _atomic_text_writer(path: Path):
+    """Write text through an exclusive temporary file without following the destination."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f'{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
-    with tmp.open('w', encoding='utf-8', newline='\n') as f:
+    original = _regular_output_state(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=path.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as handle:
+            fd = None
+            created = os.fstat(handle.fileno())
+            yield handle
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        temporary = _regular_output_state(tmp)
+        if temporary is None or not os.path.samestat(created, temporary):
+            raise RuntimeError(f'{tmp}: temporary output changed while it was being written')
+        current = _regular_output_state(path)
+        if ((original is None) != (current is None)
+                or (original is not None and not os.path.samestat(original, current))):
+            raise RuntimeError(f'{path}: output path changed while it was being written')
+        _replace_with_retry(tmp, path)
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp.unlink(missing_ok=True)
+
+
+def write_text_atomic(path, text: str) -> None:
+    """Atomically replace a regular text file without following symbolic links."""
+    with _atomic_text_writer(Path(path)) as handle:
+        handle.write(text)
+
+
+def write_json(path, value) -> None:
+    """Atomic write: temp file in the same directory, fsync, then replace."""
+    with _atomic_text_writer(Path(path)) as f:
         json.dump(value, f, ensure_ascii=False, indent=2, allow_nan=False)
         f.write('\n')
-        f.flush()
-        os.fsync(f.fileno())
-    _replace_with_retry(tmp, path)
 
 
 def write_jsonl(path, rows) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
-    with tmp.open('w', encoding='utf-8', newline='\n') as f:
+    with _atomic_text_writer(Path(path)) as f:
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
-        f.flush()
-        os.fsync(f.fileno())
-    _replace_with_retry(tmp, path)
 
 
 def read_jsonl(path, tolerate_torn_tail: bool = True) -> list:
@@ -156,20 +196,69 @@ class JsonlAppender:
     def __init__(self, path, fsync_seconds: float = 2.0):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._repair_tail()
-        self.handle = self.path.open('a', encoding='utf-8', newline='\n')
+        fd = self._open_regular_file()
+        try:
+            self._repair_tail(fd)
+            self.handle = os.fdopen(fd, 'a', encoding='utf-8', newline='\n')
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
         self.fsync_seconds = fsync_seconds
         self.last_sync = time.monotonic()
         self.lock = threading.Lock()
 
-    def _repair_tail(self) -> None:
-        if not self.path.exists() or self.path.stat().st_size == 0:
+    def _open_regular_file(self) -> int:
+        flags = os.O_RDWR | os.O_APPEND | os.O_CREAT
+        flags |= (
+            getattr(os, 'O_CLOEXEC', 0)
+            | getattr(os, 'O_NOFOLLOW', 0)
+            | getattr(os, 'O_BINARY', 0)
+        )
+        for _ in range(3):
+            original = _regular_output_state(self.path)
+            open_flags = flags | (os.O_EXCL if original is None else 0)
+            try:
+                fd = os.open(self.path, open_flags, 0o600)
+            except FileExistsError:
+                continue
+            except OSError:
+                _regular_output_state(self.path)
+                raise
+            try:
+                opened = os.fstat(fd)
+                if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+                    raise RuntimeError(f'{self.path}: output path must be a single-link regular file')
+                current = _regular_output_state(self.path)
+                if current is None or not os.path.samestat(opened, current):
+                    raise RuntimeError(f'{self.path}: output path changed while it was being opened')
+                if original is not None and not os.path.samestat(original, current):
+                    raise RuntimeError(f'{self.path}: output path changed while it was being opened')
+                return fd
+            except BaseException:
+                os.close(fd)
+                raise
+        raise RuntimeError(f'{self.path}: output path changed while it was being opened')
+
+    @staticmethod
+    def _repair_tail(fd: int) -> None:
+        size = os.fstat(fd).st_size
+        if size == 0:
             return
-        data = self.path.read_bytes()
+        os.lseek(fd, 0, os.SEEK_SET)
+        data = bytearray()
+        while len(data) < size:
+            block = os.read(fd, min(1024 * 1024, size - len(data)))
+            if not block:
+                break
+            data.extend(block)
         if data.endswith(b'\n'):
             return
         cut = data.rfind(b'\n') + 1
-        self.path.write_bytes(data[:cut])
+        os.ftruncate(fd, cut)
+        os.lseek(fd, 0, os.SEEK_END)
 
     def write(self, row) -> None:
         with self.lock:

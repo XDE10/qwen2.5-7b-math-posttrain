@@ -12,6 +12,7 @@ from pathlib import Path
 
 from math_posttrain.common import (
     log, now_iso, read_json, read_jsonl, sha256_file, sha256_text, workspace, write_json, write_jsonl,
+    write_text_atomic,
 )
 from math_posttrain.grading import GRADER_VERSION, Grader, clean_reference
 from math_posttrain.metrics import bootstrap_ci, budget_curve, paired_bootstrap, reflection_count, summarize, tail_repetition
@@ -372,7 +373,7 @@ def main() -> None:
             )
 
     report_dir.mkdir(parents=True, exist_ok=True)
-    (report_dir / 'results.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    write_text_atomic(report_dir / 'results.md', '\n'.join(lines) + '\n')
     slim = {tag: {n: {k: v for k, v in s.items() if k not in ('per_problem_acc', 'per_problem_n')} for n, s in sm.items()}
             for tag, sm in table.items()}
     write_json(report_dir / 'results.json', {

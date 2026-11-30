@@ -9,7 +9,8 @@ import pytest
 
 from math_posttrain import cli, decontam, formats, grading, metrics, models, prepare_data, score
 from math_posttrain.common import (
-    REQUIREMENTS_DIR, ROOT, get_config_dir, load_config, read_json, read_jsonl, sha256_file, write_json, write_jsonl,
+    JsonlAppender, REQUIREMENTS_DIR, ROOT, get_config_dir, load_config, read_json, read_jsonl, sha256_file,
+    write_json, write_jsonl, write_text_atomic,
 )
 
 
@@ -168,6 +169,84 @@ def test_end_to_end_fake_eval_and_score(tmp_path, monkeypatch):
     assert 'status_counts' in results['results']['demo']['aime24']
     assert 'how_counts' in results['results']['demo']['aime24']
     assert (out_dir / 'evals' / 'results.md').is_file()
+
+
+def test_score_rejects_results_symlink_without_changing_target(tmp_path, monkeypatch):
+    bench_dir = tmp_path / 'benchmarks'
+    evals_root = tmp_path / 'imported_evals'
+    write_jsonl(bench_dir / 'math500.jsonl', [
+        {'sample_id': 'math500/00', 'problem': '2+2', 'answer': '4', 'level': 1},
+    ])
+    evals_root.mkdir()
+    target = tmp_path / 'operator_file'
+    target.write_text('keep me', encoding='utf-8')
+    try:
+        (evals_root / 'results.md').symlink_to(target)
+    except (NotImplementedError, OSError):
+        pytest.skip('symbolic links are unavailable')
+
+    class _StubGrader:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    monkeypatch.setattr(score, 'Grader', _StubGrader)
+    monkeypatch.setattr(sys, 'argv', [
+        'math-posttrain score', '--evals-root', str(evals_root), '--bench-dir', str(bench_dir),
+        '--tags', 'demo', '--benchmarks', 'math500',
+    ])
+    with pytest.raises(RuntimeError, match='single-link regular file'):
+        score.main()
+    assert target.read_text(encoding='utf-8') == 'keep me'
+
+
+def test_secure_output_writers_preserve_regular_file_behavior(tmp_path):
+    text_path = tmp_path / 'report.txt'
+    write_text_atomic(text_path, 'first')
+    write_text_atomic(text_path, 'second')
+    assert text_path.read_text(encoding='utf-8') == 'second'
+
+    json_path = tmp_path / 'record.json'
+    write_json(json_path, {'value': 1})
+    write_json(json_path, {'value': 2})
+    assert read_json(json_path) == {'value': 2}
+
+    jsonl_path = tmp_path / 'rows.jsonl'
+    write_jsonl(jsonl_path, [{'value': 1}])
+    write_jsonl(jsonl_path, [{'value': 2}])
+    assert read_jsonl(jsonl_path, tolerate_torn_tail=False) == [{'value': 2}]
+
+    append_path = tmp_path / 'append.jsonl'
+    append_path.write_bytes(b'{"value": 1}\n{"torn":')
+    with JsonlAppender(append_path, fsync_seconds=0) as appender:
+        appender.write({'value': 2})
+    assert read_jsonl(append_path, tolerate_torn_tail=False) == [{'value': 1}, {'value': 2}]
+
+
+def test_jsonl_appender_rejects_symlink_without_changing_target(tmp_path):
+    target = tmp_path / 'operator_file.jsonl'
+    target.write_text('{"keep": true}\n', encoding='utf-8')
+    link = tmp_path / 'journal.jsonl'
+    try:
+        link.symlink_to(target)
+    except (NotImplementedError, OSError):
+        pytest.skip('symbolic links are unavailable')
+
+    with pytest.raises(RuntimeError, match='single-link regular file'):
+        JsonlAppender(link)
+    assert target.read_text(encoding='utf-8') == '{"keep": true}\n'
+
+    directory = tmp_path / 'not_a_regular_file'
+    directory.mkdir()
+    with pytest.raises(RuntimeError, match='single-link regular file'):
+        write_text_atomic(directory, 'replacement')
+    with pytest.raises(RuntimeError, match='single-link regular file'):
+        JsonlAppender(directory)
 
 
 def test_select_clean_rl_pool_cross_batch_invariant_and_shortfall():
