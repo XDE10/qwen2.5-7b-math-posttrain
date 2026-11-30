@@ -18,7 +18,7 @@ import os
 import re
 from collections import Counter
 
-GRADER_VERSION = 'final-segment-last-box/math-verify-0.9.0-r3'
+GRADER_VERSION = 'final-segment-last-box/math-verify-0.9.0-r4'
 _BOX = re.compile(r'\\(?:boxed|fbox)\s*\{')
 
 
@@ -101,7 +101,7 @@ def _parse_gold(mv, reference: str, t: float):
 
 
 def grade_text(text: str, reference, inner_timeout: float = 5.0, strict: bool = False) -> dict:
-    """Grade one output against one reference. Runs inside a worker process."""
+    """Grade one output; ``pred`` is display-bounded and ``pred_full`` is the clustering value."""
     mv = _math_verify()
     t = _timeout(inner_timeout)
     ref = clean_reference(reference)
@@ -116,7 +116,7 @@ def grade_text(text: str, reference, inner_timeout: float = 5.0, strict: bool = 
         return {'status': 'ref_unparsed'}
     segment = final_segment(text or '', strict=strict)
     if strict and not segment:
-        return {'status': 'no_answer', 'how': 'missing_answer_tag', 'pred': None}
+        return {'status': 'no_answer', 'how': 'missing_answer_tag', 'pred': None, 'pred_full': None}
     boxes = [b.strip() for b in boxed_contents(segment) if b.strip()]
     if boxes:
         raw_candidates = [('last_box', boxes[-1])]
@@ -124,12 +124,13 @@ def grade_text(text: str, reference, inner_timeout: float = 5.0, strict: bool = 
             distinct = list(dict.fromkeys(boxes))
             if len(distinct) > 1:
                 raw_candidates.append(('multi_box', ', '.join(distinct)))
-        default_how, default_shown = 'last_box', boxes[-1]
+        default_how, default_full = 'last_box', boxes[-1]
+        default_shown = default_full
     elif strict:
-        return {'status': 'no_answer', 'how': 'missing_box', 'pred': None}
+        return {'status': 'no_answer', 'how': 'missing_box', 'pred': None, 'pred_full': None}
     else:
         tail = segment[-3000:]
-        default_how, default_shown = 'no_box_fallback', None
+        default_how, default_full, default_shown = 'no_box_fallback', None, None
         raw_candidates = [(default_how, tail)]
     failure = None
     parsed_any = False
@@ -141,7 +142,8 @@ def grade_text(text: str, reference, inner_timeout: float = 5.0, strict: bool = 
                                                  mv.ExprExtractionConfig()],
                     parsing_timeout=t, raise_on_error=True,
                 )
-                default_shown = cand_str = str(prediction[-1])[:200] if prediction else None
+                default_full = cand_str = str(prediction[-1]) if prediction else None
+                default_shown = default_full[:200] if default_full else None
             else:
                 prediction = mv.parse(
                     '\\boxed{' + cand_str + '}', extraction_config=[mv.LatexExtractionConfig()],
@@ -158,7 +160,12 @@ def grade_text(text: str, reference, inner_timeout: float = 5.0, strict: bool = 
         parsed_any = True
         try:
             if mv.verify(gold, prediction, timeout_seconds=t, raise_on_error=True):
-                return {'status': 'correct', 'how': cand_how, 'pred': (cand_str or '')[:500]}
+                pred_full = cand_str or ''
+                display_limit = 200 if cand_how == 'no_box_fallback' else 500
+                return {
+                    'status': 'correct', 'how': cand_how,
+                    'pred': pred_full[:display_limit], 'pred_full': pred_full,
+                }
         except TimeoutException:
             failure = {'status': 'timeout', 'how': 'comparison_timeout'}
         except Exception as error:
@@ -166,8 +173,14 @@ def grade_text(text: str, reference, inner_timeout: float = 5.0, strict: bool = 
     if failure:
         return failure
     if not parsed_any:
-        return {'status': 'no_answer', 'how': default_how, 'pred': default_shown}
-    return {'status': 'wrong', 'how': default_how, 'pred': (default_shown or '')[:500]}
+        return {
+            'status': 'no_answer', 'how': default_how,
+            'pred': default_shown, 'pred_full': default_full,
+        }
+    return {
+        'status': 'wrong', 'how': default_how,
+        'pred': (default_shown or '')[:500], 'pred_full': default_full or '',
+    }
 
 
 def equivalent(a: str, b: str, inner_timeout: float = 5.0) -> bool:

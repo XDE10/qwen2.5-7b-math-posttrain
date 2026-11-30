@@ -82,6 +82,7 @@ def score_one(grader: Grader, out_dir: Path, rows: dict, *, benchmark_sha256: st
                 and row.get('status') in GRADABLE_STATUSES
                 and row.get('text_sha256')
                 and 'reference_clean' in row
+                and 'pred_full' in row
             ):
                 cached[(row['sample_id'], row['draw'])] = row
 
@@ -99,7 +100,8 @@ def score_one(grader: Grader, out_dir: Path, rows: dict, *, benchmark_sha256: st
         if prev and prev.get('text_sha256') == text_sha and prev.get('reference_clean') == ref_clean:
             reusable[key] = {
                 'sample_id': key[0], 'draw': key[1], 'status': prev['status'],
-                'correct': prev['status'] == 'correct', 'pred': prev.get('pred'), 'how': prev.get('how'),
+                'correct': prev['status'] == 'correct',
+                'pred': prev.get('pred'), 'pred_full': prev.get('pred_full'), 'how': prev.get('how'),
                 'tokens': r['tokens'], 'finish_reason': r['finish_reason'],
                 'tail_repetition': tail_repetition(r['text']), 'reflections': reflection_count(r['text']),
                 'grader': GRADER_VERSION, 'strict': bool(strict),
@@ -114,7 +116,8 @@ def score_one(grader: Grader, out_dir: Path, rows: dict, *, benchmark_sha256: st
         text_sha, ref_clean = meta_by_key[key]
         reusable[key] = {
             'sample_id': key[0], 'draw': key[1], 'status': grade['status'],
-            'correct': grade['status'] == 'correct', 'pred': grade.get('pred'), 'how': grade.get('how'),
+            'correct': grade['status'] == 'correct',
+            'pred': grade.get('pred'), 'pred_full': grade.get('pred_full'), 'how': grade.get('how'),
             'tokens': r['tokens'], 'finish_reason': r['finish_reason'],
             'tail_repetition': tail_repetition(r['text']), 'reflections': reflection_count(r['text']),
             'grader': GRADER_VERSION, 'strict': bool(strict),
@@ -152,8 +155,11 @@ def score_one(grader: Grader, out_dir: Path, rows: dict, *, benchmark_sha256: st
     majority = {}
     for sid, group in by_problem.items():
         if len(group) > 1:
-            cluster = grader.majority_cluster([g['pred'] if g['status'] in ('correct', 'wrong') else None for g in group])
-            majority[sid] = bool(cluster) and group[cluster[0]]['correct']
+            cluster = grader.majority_cluster([
+                g['pred_full'] if g['status'] in ('correct', 'wrong') else None for g in group
+            ])
+            # Every gradable member's status was independently verified from this complete value.
+            majority[sid] = bool(cluster) and group[cluster[0]]['status'] == 'correct'
 
     protocol_summary = {
         k: protocol.get(k)
