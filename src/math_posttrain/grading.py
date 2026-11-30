@@ -18,8 +18,13 @@ import os
 import re
 from collections import Counter
 
-GRADER_VERSION = 'final-segment-last-box/math-verify-0.9.0-r3'
+GRADER_VERSION = 'final-segment-last-box/math-verify-0.9.0-r4'
 _BOX = re.compile(r'\\(?:boxed|fbox)\s*\{')
+MAX_BOX_MARKERS = 256
+
+
+class BoxExtractionLimitError(ValueError):
+    """Raised when model output exceeds the bounded box-extraction budget."""
 
 
 def final_segment(text: str, strict: bool = False) -> str:
@@ -35,18 +40,39 @@ def final_segment(text: str, strict: bool = False) -> str:
 
 def boxed_contents(text: str) -> list:
     """Contents of every balanced \\boxed{...} / \\fbox{...}, in order of appearance."""
-    out = []
-    for match in _BOX.finditer(text):
-        i, depth = match.end(), 1
-        while i < len(text) and depth:
-            if text[i] == '\\' and i + 1 < len(text) and text[i + 1] in '{}':
-                i += 2
-                continue
-            depth += (text[i] == '{') - (text[i] == '}')
-            i += 1
-        if depth == 0:
-            out.append(text[match.end():i - 1])
-    return out
+    # Track global brace depth and each box's opening depth so every character is scanned once.
+    # Slots preserve marker order when nested boxes close before their parents.
+    out: list[str | None] = []
+    active: list[tuple[int, int, int]] = []  # (output slot, content start, opening depth)
+    matches = iter(_BOX.finditer(text))
+    match = next(matches, None)
+    depth = 0
+    i = 0
+    while i < len(text):
+        if match is not None and i == match.start():
+            if len(out) >= MAX_BOX_MARKERS:
+                raise BoxExtractionLimitError(
+                    f'completion contains more than {MAX_BOX_MARKERS} box markers'
+                )
+            slot = len(out)
+            out.append(None)
+            active.append((slot, match.end(), depth))
+            depth += 1  # The marker's opening brace is part of the regex match.
+            i = match.end()
+            match = next(matches, None)
+            continue
+        if text[i] == '\\' and i + 1 < len(text) and text[i + 1] in '{}':
+            i += 2
+            continue
+        if text[i] == '{':
+            depth += 1
+        elif text[i] == '}':
+            depth -= 1
+            if active and active[-1][2] == depth:
+                slot, start, _ = active.pop()
+                out[slot] = text[start:i]
+        i += 1
+    return [box for box in out if box is not None]
 
 
 def last_box_without_final_tag(text: str) -> str | None:
@@ -195,10 +221,21 @@ def _ping():
 def _grade_task(args):
     text, reference, inner, *rest = args
     strict = rest[0] if rest else False
+    last_box_fallback = rest[1] if len(rest) > 1 else False
     _math_verify()
     from math_verify.errors import TimeoutException
     try:
-        return grade_text(text, reference, inner, strict=strict)
+        grade = grade_text(text, reference, inner, strict=strict)
+        if last_box_fallback and grade.get('how') == 'missing_answer_tag':
+            fallback_text = last_box_without_final_tag(text)
+            if fallback_text is not None:
+                grade = {
+                    **grade_text(fallback_text, reference, inner, strict=True),
+                    'how': 'last_box_fallback',
+                }
+        return grade
+    except BoxExtractionLimitError as error:
+        return {'status': 'error', 'how': 'box_extraction_limit', 'error': str(error)}
     except TimeoutException:
         return {'status': 'timeout', 'how': 'parse_timeout'}
     except Exception as error:  # surfaced to the caller as an infrastructure status
@@ -283,9 +320,12 @@ class Grader:
                 self.restart()
         return results
 
-    def grade_many(self, items, strict: bool = False) -> list:
+    def grade_many(self, items, strict: bool = False, last_box_fallback: bool = False) -> list:
         """items: iterable of (text, reference) -> list of grade dicts, same order."""
-        payloads = [(text, ref, self.inner_timeout, strict) for text, ref in items]
+        payloads = [
+            (text, ref, self.inner_timeout, strict, last_box_fallback)
+            for text, ref in items
+        ]
         return self._map(_grade_task, payloads, {'status': 'timeout'})
 
     def equivalent_many(self, pairs) -> list:
