@@ -83,9 +83,14 @@ math-posttrain infer --prompt "Solve x^2 - 5x + 6 = 0."
 # CLI inference with companion MMR-50 LoRA adapter
 math-posttrain infer --adapter mmr50_lora --prompt "Find the remainder when 2^100 is divided by 7."
 
-# OpenAI-compatible vLLM API server (requires eval env)
-vllm serve XDE10/Qwen2.5-7B-Math-QFFT-R1 --dtype bfloat16 --max-model-len 32768 --port 8000
+# Local-only OpenAI-compatible vLLM API server (requires eval env)
+vllm serve XDE10/Qwen2.5-7B-Math-QFFT-R1 --dtype bfloat16 --max-model-len 32768 --host 127.0.0.1 --port 8000
 ```
+
+The example intentionally accepts connections only from the local host. Before binding to a
+non-loopback address, require a nonempty API key (`--api-key` or `VLLM_API_KEY`), terminate TLS
+at an authenticated reverse proxy, allowlist trusted client networks, and enforce request-size,
+rate, and concurrency limits at the gateway. Keep the backend port firewalled from direct access.
 
 ### 5.2 Prepare Datasets (Pinned & Decontaminated)
 

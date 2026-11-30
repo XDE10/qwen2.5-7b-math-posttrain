@@ -73,9 +73,14 @@ math-posttrain infer --prompt "Find all real values of x such that x^2 - 5x + 6 
 
 # With companion MMR-50 LoRA adapter (base-adapter compatibility is verified automatically)
 math-posttrain infer --adapter mmr50_lora --prompt "Find the remainder when 2^100 is divided by 7."
+
+# Local-only OpenAI-compatible API server (requires the eval environment)
+vllm serve XDE10/Qwen2.5-7B-Math-QFFT-R1 --dtype bfloat16 --max-model-len 32768 --host 127.0.0.1 --port 8000
 ```
 
 For a local base, the adapter must carry a matching model fingerprint or a verifiable Hugging Face base identity. Use `--allow-base-mismatch` only when you have independently checked the pair. The same check applies to `merge-lora`.
+
+The API example intentionally accepts connections only from the local host. Before binding to a non-loopback address, require a nonempty API key (`--api-key` or `VLLM_API_KEY`), terminate TLS at an authenticated reverse proxy, allowlist trusted client networks, enforce request-size, rate, and concurrency limits at the gateway, and firewall the backend port from direct access.
 
 ### 3. One-Click Evaluation (Auto-Fetch Benchmarks + vLLM 32K + Math-Verify)
 
@@ -225,9 +230,14 @@ math-posttrain infer --prompt "Find all real values of x such that x^2 - 5x + 6 
 
 # 叠加 MMR-50 LoRA Adapter 推理（自动校验基座模型匹配）
 math-posttrain infer --adapter mmr50_lora --prompt "Find the remainder when 2^100 is divided by 7."
+
+# 仅限本机访问的 OpenAI 兼容 API 服务（需要 eval 环境）
+vllm serve XDE10/Qwen2.5-7B-Math-QFFT-R1 --dtype bfloat16 --max-model-len 32768 --host 127.0.0.1 --port 8000
 ```
 
 使用本地基座时，适配器需提供匹配的模型指纹或可核验的 Hugging Face 基座身份。只有在自行核对配对后才使用 `--allow-base-mismatch`。合并 LoRA 的 `merge-lora` 也执行同样的校验。
+
+该 API 示例有意仅接受本机连接。绑定到非回环地址前，必须设置非空 API 密钥（`--api-key` 或 `VLLM_API_KEY`），在经过身份验证的反向代理处终止 TLS，仅允许受信任的客户端网络，并在网关实施请求大小、速率和并发限制；同时用防火墙阻止客户端直接访问后端端口。
 
 ### 3. 一键评测（自动下载 5 套固定 revision 评测集 + vLLM 生成 + Math-Verify 评分）
 
