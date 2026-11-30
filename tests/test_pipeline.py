@@ -340,6 +340,61 @@ def test_multi_box_how_pred_and_majority_clustering(tmp_path):
     assert summary['status_counts']['wrong'] == 1
 
 
+def test_long_prediction_display_does_not_change_majority_clustering(tmp_path, monkeypatch):
+    pytest.importorskip('math_verify')
+
+    class Verifier:
+        LatexExtractionConfig = staticmethod(dict)
+
+        def parse(self, text, **kwargs):
+            return [text]
+
+        def verify(self, gold, prediction, **kwargs):
+            return gold == prediction
+
+    monkeypatch.setattr(grading, '_math_verify', Verifier)
+    shared_prefix = 'x' * 500
+    correct_answer = shared_prefix + '4'
+    wrong_answer = shared_prefix + '5'
+    correct = grading.grade_text(formats.ANSWER_SEP + rf'\boxed{{{correct_answer}}}', correct_answer)
+    wrong = grading.grade_text(formats.ANSWER_SEP + rf'\boxed{{{wrong_answer}}}', correct_answer)
+
+    assert correct['status'] == 'correct'
+    assert wrong['status'] == 'wrong'
+    assert correct['pred'] == wrong['pred'] == shared_prefix
+    assert correct['pred_full'] == correct_answer
+    assert wrong['pred_full'] == wrong_answer
+
+    class StaticGrader:
+        def grade_many(self, items, strict=False):
+            return [correct, wrong, wrong]
+
+        def equivalent_many(self, pairs):
+            return [a == b for a, b in pairs]
+
+        def majority_cluster(self, predictions):
+            self.predictions = predictions
+            return grading.Grader.majority_cluster(self, predictions)
+
+    out_dir = tmp_path / 'eval_long_predictions'
+    write_jsonl(out_dir / 'raw.jsonl', [
+        {
+            'sample_id': 'p/0', 'draw': draw, 'text': answer,
+            'tokens': 20, 'finish_reason': 'stop',
+        }
+        for draw, answer in enumerate((correct_answer, wrong_answer, wrong_answer))
+    ])
+    rows = {'p/0': {'sample_id': 'p/0', 'problem': 'Choose the answer', 'answer': correct_answer}}
+    grader = StaticGrader()
+    summary = score.score_one(grader, out_dir, rows, require_gradable=True)
+
+    assert grader.predictions == [correct_answer, wrong_answer, wrong_answer]
+    assert summary['maj_at_n'] == 0.0
+    scored = read_jsonl(out_dir / 'scored.jsonl')
+    assert {row['pred'] for row in scored} == {shared_prefix}
+    assert [row['pred_full'] for row in scored] == [correct_answer, wrong_answer, wrong_answer]
+
+
 def test_score_benchmark_hash_mismatch_and_cache_invalidation(tmp_path):
     pytest.importorskip('math_verify')
     # Layer 1: formal identity with benchmark_sha256 rejects modified benchmark file
@@ -839,7 +894,9 @@ def test_grade_checks_last_box_before_parsing_multi_box(monkeypatch):
 
     monkeypatch.setattr(grading, '_math_verify', Verifier)
     response = formats.ANSWER_SEP + r'\boxed{5} then \boxed{4}'
-    assert grading.grade_text(response, '4') == {'status': 'correct', 'how': 'last_box', 'pred': '4'}
+    assert grading.grade_text(response, '4') == {
+        'status': 'correct', 'how': 'last_box', 'pred': '4', 'pred_full': '4',
+    }
     assert grading.grade_text(response, '7') == {'status': 'timeout', 'how': 'parse_timeout'}
 
 
