@@ -102,8 +102,43 @@ def test_final_segment_and_box_extraction():
     text = r'Try \boxed{999} first.' + formats.ANSWER_SEP + r'Correct is \boxed{\frac{1}{2}}.'
     assert formats.final_segment(text) == r'Correct is \boxed{\frac{1}{2}}.'
     assert grading.boxed_contents(formats.final_segment(text)) == [r'\frac{1}{2}']
+    assert grading.boxed_contents(r'\boxed{outer \fbox{inner} tail}') == [
+        r'outer \fbox{inner} tail', 'inner',
+    ]
     assert formats.final_segment('No separator here', strict=True) == ''
     assert grading.last_box_without_final_tag(r'Draft \boxed{1} final \boxed{2}') == '<|im_start|>answer\n\\boxed{2}'
+
+    with pytest.raises(grading.BoxExtractionLimitError, match='more than 256 box markers'):
+        grading.boxed_contents(r'\boxed{' * (grading.MAX_BOX_MARKERS + 1))
+
+
+def test_grade_task_runs_last_box_fallback_inside_worker(monkeypatch):
+    errors = types.ModuleType('math_verify.errors')
+    errors.TimeoutException = type('TimeoutException', (Exception,), {})
+    math_verify = types.ModuleType('math_verify')
+    math_verify.__path__ = []
+    math_verify.errors = errors
+    monkeypatch.setitem(sys.modules, 'math_verify', math_verify)
+    monkeypatch.setitem(sys.modules, 'math_verify.errors', errors)
+    monkeypatch.setattr(grading, '_math_verify', lambda: math_verify)
+
+    raw = r'Draft \boxed{1} final \boxed{2}'
+    calls = []
+
+    def _grade(text, reference, inner_timeout, strict=False):
+        calls.append((text, reference, inner_timeout, strict))
+        if text == raw:
+            return {'status': 'no_answer', 'how': 'missing_answer_tag', 'pred': None}
+        return {'status': 'correct', 'how': 'last_box', 'pred': '2'}
+
+    monkeypatch.setattr(grading, 'grade_text', _grade)
+    result = grading._grade_task((raw, '2', 5.0, True, True))
+
+    assert result == {'status': 'correct', 'how': 'last_box_fallback', 'pred': '2'}
+    assert calls == [
+        (raw, '2', 5.0, True),
+        ('<|im_start|>answer\n\\boxed{2}', '2', 5.0, True),
+    ]
 
 
 def test_math_verify_grading_edge_cases():

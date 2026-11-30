@@ -146,6 +146,34 @@ def test_final_answer_reward_excludes_timeouts_and_rejects_bad_references(tmp_pa
             )
 
 
+def test_final_answer_reward_does_not_retry_box_extraction_limit(tmp_path):
+    from math_posttrain.common import JsonlAppender
+    from math_posttrain.grpo import FinalAnswerReward
+
+    class _StubGrader:
+        calls = 0
+
+        def grade_many(self, items, strict=False, last_box_fallback=False):
+            self.calls += 1
+            assert strict and last_box_fallback
+            return [
+                {'status': 'error', 'how': 'box_extraction_limit', 'error': 'marker limit'}
+                for _ in items
+            ]
+
+    grader = _StubGrader()
+    with JsonlAppender(tmp_path / 'journal.jsonl') as journal:
+        reward = FinalAnswerReward(None, grader, journal, last_box_fallback=True)
+        out = reward(
+            prompts=['p'],
+            completions=[[{'content': r'\boxed{' * 257}]],
+            reference_answer=['1'],
+        )
+
+    assert out == [None]
+    assert grader.calls == 1
+
+
 def test_training_resume_identity_mismatch_and_legacy_compat(tmp_path, monkeypatch):
     from math_posttrain import grpo, train_sft
     from math_posttrain.common import read_json, write_json, write_jsonl

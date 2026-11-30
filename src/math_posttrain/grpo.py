@@ -18,7 +18,7 @@ from math_posttrain.common import (
     write_json,
 )
 from math_posttrain.formats import messages
-from math_posttrain.grading import Grader, last_box_without_final_tag
+from math_posttrain.grading import Grader
 from math_posttrain.models import describe_artifact, resolve_model, sanitize_adapter_export
 from math_posttrain.training_run import (
     CHECKPOINT_IDENTITY, bind_run, check_resume, checkpoint_binding_callback, select_checkpoint, training_lock,
@@ -37,10 +37,17 @@ class FinalAnswerReward:
         self.calls = 0
 
     def _grade(self, items):
-        grades = self.grader.grade_many(items, strict=True)
-        failed = [i for i, g in enumerate(grades) if g['status'] in ('timeout', 'error')]
+        kwargs = {'strict': True}
+        if self.last_box_fallback:
+            kwargs['last_box_fallback'] = True
+        grades = self.grader.grade_many(items, **kwargs)
+        failed = [
+            i for i, grade in enumerate(grades)
+            if grade['status'] in ('timeout', 'error') and grade.get('how') != 'box_extraction_limit'
+        ]
         if failed:
-            for i, g in zip(failed, self.grader.grade_many([items[i] for i in failed], strict=True), strict=True):
+            retry_items = [items[i] for i in failed]
+            for i, g in zip(failed, self.grader.grade_many(retry_items, **kwargs), strict=True):
                 grades[i] = g
         return grades
 
@@ -50,19 +57,7 @@ class FinalAnswerReward:
             texts = [t.split('<|im_end|>')[0] for t in raw_texts]
         else:
             texts = [c[-1]['content'] if isinstance(c, list) else c for c in completions]
-        strict_grades = self._grade(list(zip(texts, reference_answer, strict=True)))
-        results = strict_grades.copy()
-        if self.last_box_fallback:
-            candidates = []
-            for idx, grade in enumerate(strict_grades):
-                if grade.get('how') == 'missing_answer_tag':
-                    text = last_box_without_final_tag(texts[idx])
-                    if text is not None:
-                        candidates.append((idx, text, reference_answer[idx]))
-            if candidates:
-                fb_grades = self._grade([(text, ref) for _, text, ref in candidates])
-                for (idx, _, _), grade in zip(candidates, fb_grades, strict=True):
-                    results[idx] = {**grade, 'how': 'last_box_fallback'}
+        results = self._grade(list(zip(texts, reference_answer, strict=True)))
         bad_refs = [r['status'] for r in results if r['status'] in ('no_reference', 'ref_unparsed')]
         if bad_refs:
             raise ValueError(f'RL prompt pool contains ungradable reference answer(s): {Counter(bad_refs)}')
