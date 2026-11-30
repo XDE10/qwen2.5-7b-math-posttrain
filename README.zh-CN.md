@@ -124,6 +124,8 @@ bash scripts/run_train_grpo.sh grpo/dapo_16k.json    # 或 DAPO-GRPO 配置
 - **LoRA 合并**。在 CUDA 上训练一步得到 adapter，合并后重新加载。合并模型与挂载 adapter 时的 BF16 logits 最大绝对差为 `0.00390625`，重载后 `use_cache=True`。
 - **vLLM 评测**。vLLM 0.33.0 使用 `FLASH_ATTN` 对一道题生成两次。续跑保留首条记录，并复现了缺失的一条输出。切换 backend 会被拒绝，Math-Verify 将两条输出均记为 `no_answer`。
 
+同日也在 Colab G4（NVIDIA RTX PRO 6000 Blackwell Server Edition）上用 `f45891a` 通过了同样的最小模型验收。QFFT 续跑后权重再次与不中断对照完全一致，LoRA 合并的最大 logits 差值相同，vLLM 使用 `TRITON_ATTN` 完成了生成、补抽和 Math-Verify 评分。
+
 这次验收覆盖最小模型的执行链路。完整 7B 训练与续跑、公开发布的 7B 基座和 adapter 配对、监督 SFT 与 GRPO/MMR 训练入口、正式 32K 评测准确率均未纳入本次验收。[实验报告](docs/experiment_report.md#42-gpu-实机验收)
 
 ## 目录结构

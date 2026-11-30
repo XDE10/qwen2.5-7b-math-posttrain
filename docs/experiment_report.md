@@ -76,7 +76,7 @@
 ### 4.1 结项状态与历史目标披露
 - **已完成交付**：单卡全参 QFFT 复现（Comp100 `+7.56 pp [+3.88, +11.44]`，Tier-A 可复算）、两份公开 Hugging Face 权重（`qfft_r1` 与 `mmr50_lora`）、完整 5 项 32K 正式评测账本、IS 掩码长度效率对照实验，以及 RL 停滞的遥测与重放诊断。
 - **历史高目标退役说明**：实验中期曾设定一项内部 RL 冲刺目标——“单一最终 RL 检查点在全部 5 项正式基准上均比 `R1 QFFT-750` 至少高 `+2 pp`”。该目标在单卡算力与配方条件下**未能达成**，已于结项前正式退役；项目以诚实披露正向主结果与 RL 负结果/诊断收口。
-- **自动验收**。仓库 CI 覆盖 Linux CPU 单测、`math-posttrain verify-results`（Tier-A 账本复算）与离线 `FakeEngine` 评测和评分。历史 RTX PRO 6000 实验和下述 L4 手动验收均在自动 CI 之外执行。
+- **自动验收**。仓库 CI 覆盖 Linux CPU 单测、`math-posttrain verify-results`（Tier-A 账本复算）与离线 `FakeEngine` 评测和评分。历史 RTX PRO 6000 实验和下述 L4、G4 手动验收均在自动 CI 之外执行。
 
 ### 4.2 GPU 实机验收
 
@@ -86,7 +86,9 @@
 2. **LoRA 导出、合并与重载**。在最小 QFFT 模型上用 PEFT 在 CUDA 执行一个优化器步，得到非零 adapter。用仓库 `merge-lora` 合并后重新加载独立权重，在同一批输入上的 BF16 logits 与挂载 adapter 时的最大绝对差为 `0.00390625`。同一输入上，挂载前后的最大差为 `0.276611328125`，重载后 `use_cache=True`。
 3. **vLLM 生成、续跑与评分**。vLLM 0.33.0 在 GPU 上实际使用 `FLASH_ATTN` 生成两条输出，每条 256 token。保留第 1 条、移除第 2 条来模拟生成中断。更换后端的续跑被拒绝，原后端续跑保留首条记录并补回缺失输出，文本与首次生成一致。两条输出均由 Math-Verify 成功归类为 `no_answer`，评分摘要的抽样覆盖校验通过。
 
-验收覆盖小模型上的 GPU 路径和上述边界行为。范围之外包括完整 7B QFFT 训练与长程恢复、公开的 `qfft_r1` 和 `mmr50_lora` 权重配对、监督 SFT 与 GRPO/MMR 训练和续跑、正式 32K 五套基准的准确率和吞吐，以及跨 GPU 或训练种子的恢复一致性。
+同日在单张 Colab G4（NVIDIA RTX PRO 6000 Blackwell Server Edition，97,887 MiB）上用同样的最小模型和测试规模复验。QFFT 在同一张 G4 上恢复至 step 2 后，与不中断对照的最终权重最大绝对差为 `0`，更改 `--max-steps` 的恢复被拒绝。LoRA 合并重载后的 BF16 logits 最大绝对差为 `0.00390625`。vLLM 0.33.0 使用 `TRITON_ATTN`，续跑只补回缺失输出，文本与首次一致，换用 `FLASH_ATTN` 的续跑被拒绝。评分成功，两条输出均为 `no_answer`。[G4 复验所用提交](https://github.com/XDE10/qwen2.5-7b-math-posttrain/commit/f45891a288fd85c7a9d52225ae2afcdee5298523)
+
+验收覆盖小模型上的 GPU 路径和上述边界行为。范围之外包括完整 7B QFFT 训练与长程恢复、公开的 `qfft_r1` 和 `mmr50_lora` 权重配对、监督 SFT 与 GRPO/MMR 训练和续跑、正式 32K 五套基准的准确率和吞吐，以及在不同 GPU 间迁移同一 checkpoint 或更换训练种子后的恢复一致性。
 
 ### 4.3 局限性与 Future Work
 1. **单变量 RL 消融与配方改进（Future Work）**：若具备多卡算力，应优先做单变量对照，验证：**纯 0/1 最终答案奖励（移除 MMR 相似度惩罚与冲突格式奖）+ 按有效 token 归一化（DAPO）而非 16K 固定分母 + 适配 LoRA 的学习率（`5e-6 ~ 1e-5`）与更低 KL（`beta ≤ 0.01`）+ 提前按 QFFT-750 实测通过率筛出 1–5/6 中等难度高质量题池**。
