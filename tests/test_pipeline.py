@@ -34,6 +34,25 @@ class _FakeTokenizer:
         return {'input_ids': [ord(c) for c in text]}
 
 
+class _FakeDownloadResponse:
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.offset = 0
+        self.read_sizes = []
+
+    def read1(self, size: int) -> bytes:
+        self.read_sizes.append(size)
+        chunk = self.data[self.offset : self.offset + size]
+        self.offset += len(chunk)
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+
 def test_all_shipped_configs_load_without_hardcoded_paths():
     cfg_dir = get_config_dir()
     cfg_files = sorted(cfg_dir.rglob('*.json'))
@@ -50,6 +69,43 @@ def test_stage_requirements_cover_auto_data_prep():
     for name in ('eval.txt', 'train.txt', 'rl.txt'):
         raw = (REQUIREMENTS_DIR / name).read_text(encoding='utf-8').lower()
         assert 'pandas' in raw and 'pyarrow' in raw, f'{name} must include pandas & pyarrow for auto data prep'
+
+
+def test_pinned_download_is_chunked_bounded_and_preserves_valid_bytes(monkeypatch):
+    valid = b'pinned dataset bytes'
+    valid_response = _FakeDownloadResponse(valid)
+    oversized_response = _FakeDownloadResponse(valid + b'!')
+    responses = iter((valid_response, oversized_response))
+    monkeypatch.setattr(prepare_data.urllib.request, 'urlopen', lambda *args, **kwargs: next(responses))
+    spec = {
+        'repo': 'owner/dataset',
+        'revision': 'a' * 40,
+        'file': 'data.jsonl',
+        'sha256': prepare_data.sha256_bytes(valid),
+        'max_bytes': len(valid),
+    }
+
+    assert prepare_data.download_pinned(spec) == valid
+    assert all(0 < size <= prepare_data.DOWNLOAD_CHUNK_BYTES for size in valid_response.read_sizes)
+    with pytest.raises(RuntimeError, match='byte limit'):
+        prepare_data.download_pinned({**spec, 'sha256': prepare_data.sha256_bytes(valid + b'!')})
+    assert oversized_response.offset == len(valid) + 1
+
+
+def test_pinned_download_enforces_cumulative_deadline(monkeypatch):
+    response = _FakeDownloadResponse(b'late')
+    clock = iter((0.0, 0.0, prepare_data.DOWNLOAD_DEADLINE_SECONDS + 1.0))
+    monkeypatch.setattr(prepare_data.time, 'monotonic', lambda: next(clock))
+    monkeypatch.setattr(prepare_data.urllib.request, 'urlopen', lambda *args, **kwargs: response)
+    spec = {
+        'repo': 'owner/dataset',
+        'revision': 'a' * 40,
+        'file': 'data.jsonl',
+        'sha256': prepare_data.sha256_bytes(b'late'),
+    }
+
+    with pytest.raises(RuntimeError, match='deadline'):
+        prepare_data.download_pinned(spec)
 
 
 def test_dtype_kwarg_adapts_to_transformers_version(monkeypatch):

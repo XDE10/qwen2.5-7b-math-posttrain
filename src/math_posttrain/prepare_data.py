@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import io
 import json
 import os
+import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -24,6 +27,10 @@ from math_posttrain.formats import ANSWER_TAG, canonical_response
 from math_posttrain.grading import reference_for_s1
 
 SEALED_MATH500 = '2d87783f5679c481cbeeb475faf064f6ff08d4ad76c1e5fea5ca383a939ab4c0'
+DOWNLOAD_CHUNK_BYTES = 1024 * 1024
+DOWNLOAD_MEMORY_BYTES = 8 * 1024 * 1024
+DOWNLOAD_MAX_BYTES = 512 * 1024 * 1024
+DOWNLOAD_DEADLINE_SECONDS = 300
 
 BENCHMARKS = {
     'math500': {
@@ -78,12 +85,42 @@ def download_pinned(spec: dict) -> bytes:
     endpoint = os.environ.get('HF_ENDPOINT', 'https://huggingface.co').rstrip('/')
     prefix = '' if spec.get('kind') == 'model' else 'datasets/'
     url = f"{endpoint}/{prefix}{spec['repo']}/resolve/{spec['revision']}/{spec['file']}"
-    with urllib.request.urlopen(url, timeout=300) as response:
-        data = response.read()
-    digest = sha256_bytes(data)
-    if digest != spec['sha256']:
-        raise RuntimeError(f"{spec['repo']}/{spec['file']}: sha256 {digest} != pinned {spec['sha256']}")
-    return data
+    source = f"{spec['repo']}/{spec['file']}"
+    max_bytes = spec.get('max_bytes', DOWNLOAD_MAX_BYTES)
+    if (
+        not isinstance(max_bytes, int) or isinstance(max_bytes, bool)
+        or not 0 < max_bytes <= DOWNLOAD_MAX_BYTES
+    ):
+        raise ValueError(f'{source}: max_bytes must be an integer from 1 through {DOWNLOAD_MAX_BYTES}')
+
+    deadline = time.monotonic() + DOWNLOAD_DEADLINE_SECONDS
+    with (
+        urllib.request.urlopen(url, timeout=DOWNLOAD_DEADLINE_SECONDS) as response,
+        tempfile.SpooledTemporaryFile(max_size=DOWNLOAD_MEMORY_BYTES, mode='w+b') as body,
+    ):
+        # HTTPResponse.read1 performs at most one raw read, so trickled chunks cannot bypass deadline checks.
+        read_chunk = getattr(response, 'read1', None) or response.read
+        digest = hashlib.sha256()
+        received = 0
+        while True:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'{source}: download exceeded {DOWNLOAD_DEADLINE_SECONDS}s deadline')
+            chunk = read_chunk(min(DOWNLOAD_CHUNK_BYTES, max_bytes - received + 1))
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'{source}: download exceeded {DOWNLOAD_DEADLINE_SECONDS}s deadline')
+            if not chunk:
+                break
+            received += len(chunk)
+            if received > max_bytes:
+                raise RuntimeError(f'{source}: download exceeds {max_bytes} byte limit')
+            digest.update(chunk)
+            body.write(chunk)
+
+        actual_digest = digest.hexdigest()
+        if actual_digest != spec['sha256']:
+            raise RuntimeError(f"{source}: sha256 {actual_digest} != pinned {spec['sha256']}")
+        body.seek(0)
+        return body.read(received)
 
 
 def _records(data: bytes, filename: str) -> list[dict]:
