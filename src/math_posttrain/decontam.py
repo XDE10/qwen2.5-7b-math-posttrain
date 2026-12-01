@@ -100,7 +100,7 @@ def check(train: list, benchmarks: dict, review_path: Path | None = None) -> dic
 def load_benchmarks(bench_dir) -> dict:
     out = {}
     for path in sorted(Path(bench_dir).glob('*.jsonl')):
-        out[path.stem] = [(r['sample_id'], r['problem']) for r in read_jsonl(path)]
+        out[path.stem] = [(r['sample_id'], r['problem']) for r in read_jsonl(path, tolerate_torn_tail=False)]
     return out
 
 
@@ -109,7 +109,7 @@ def main() -> None:
     p.add_argument('--train', required=True, help='Training JSONL with sample_id and question/problem')
     p.add_argument('--bench-dir', help='Benchmark JSONL directory (default: data/benchmarks)')
     a = p.parse_args()
-    rows = read_jsonl(a.train)
+    rows = read_jsonl(a.train, tolerate_torn_tail=False)
     train = [(r['sample_id'], r.get('question') or r.get('problem')) for r in rows]
     benchmarks = load_benchmarks(a.bench_dir or workspace().benchmarks)
     report = check(train, benchmarks)

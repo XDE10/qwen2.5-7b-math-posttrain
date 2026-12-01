@@ -38,7 +38,7 @@ export PYTHONUTF8=1
 SKIP_PREP=0
 for arg in "$@"; do
   case "$arg" in
-    --resume|--data|--data=*) SKIP_PREP=1 ;;
+    -h|--help|--resume|--data|--data=*) SKIP_PREP=1 ;;
   esac
 done
 

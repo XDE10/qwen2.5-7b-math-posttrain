@@ -207,6 +207,16 @@ def build_sft_dataset(out_path: Path | None = None, bench_dir: Path | None = Non
     return out
 
 
+def _first_present(row: dict, *keys: str) -> str:
+    for key in keys:
+        val = row.get(key)
+        if val is not None:
+            text = str(val).strip()
+            if text:
+                return text
+    return ''
+
+
 def select_clean_rl_pool(records_iter, benchmarks: dict, *, limit: int, batch_size: int = 256) -> tuple[list[dict], dict]:
     """Scan a deterministic record stream in batches, deduplicating and decontaminating until `limit` rows are found.
 
@@ -258,8 +268,8 @@ def select_clean_rl_pool(records_iter, benchmarks: dict, *, limit: int, batch_si
         return False
 
     for i, r in enumerate(records_iter):
-        question = str(r.get('problem') or r.get('question') or '').strip()
-        answer = str(r.get('answer') or r.get('solution') or '').strip()
+        question = _first_present(r, 'problem', 'question')
+        answer = _first_present(r, 'answer', 'solution')
         if not question or not answer:
             skipped_empty += 1
             continue

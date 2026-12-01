@@ -10,7 +10,7 @@ import argparse
 import inspect
 import time
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import ExitStack
 from pathlib import Path
 
 from math_posttrain.common import (
@@ -159,15 +159,25 @@ def build_grpo_config(cfg: dict, out_dir: Path, *, smoke: bool, max_steps: int |
     return config_cls(**{k: v for k, v in kwargs.items() if k in fields})
 
 
+def _first_present(row: dict, *keys: str) -> str:
+    for key in keys:
+        val = row.get(key)
+        if val is not None:
+            text = str(val).strip()
+            if text:
+                return text
+    return ''
+
+
 def load_pool(pool_path: Path) -> list[dict]:
     if not pool_path.is_file():
         raise FileNotFoundError(
             f'RL prompt pool not found: {pool_path}. Run `math-posttrain prepare-data --rl` first.'
         )
     rows = []
-    for i, r in enumerate(read_jsonl(pool_path)):
-        q = str(r.get('question') or r.get('problem') or '').strip()
-        ans = str(r.get('reference_answer') or r.get('answer') or '').strip()
+    for i, r in enumerate(read_jsonl(pool_path, tolerate_torn_tail=False)):
+        q = _first_present(r, 'question', 'problem')
+        ans = _first_present(r, 'reference_answer', 'answer')
         if q and ans:
             rows.append({'sample_id': r.get('sample_id', f'pool/{i:05d}'), 'question': q, 'reference_answer': ans})
     if not rows:
@@ -230,6 +240,8 @@ def main() -> None:
     a = p.parse_args()
     if a.allow_legacy_resume and not a.resume:
         p.error('--allow-legacy-resume requires --resume')
+    if a.max_steps is not None and a.max_steps <= 0:
+        p.error('--max-steps must be a positive integer')
 
     cfg = load_config(a.config)
     ws = workspace()
@@ -298,15 +310,15 @@ def _run(a, cfg, ws, out_dir):
     )
 
     record = bind_run(out_dir, checkpoint, full_identity, previous)
-    journal = JsonlAppender(out_dir / 'reward_status.jsonl')
-    grading_ctx = nullcontext() if mmr_cfg else Grader(workers=cfg.get('reward_workers', 4))
     t0 = time.monotonic()
-    with grading_ctx as grader:
+    with ExitStack() as stack:
         if mmr_cfg:
             reward = MmrReward(tok, cfg, JinaEmbeddings(mmr_cfg))
             trainer_cls = MmrDRGRPOTrainer
             extra = {'prompt_limit': cfg['max_prompt_tokens'], 'scheduler_steps': mmr_cfg['scheduler_steps']}
         else:
+            journal = stack.enter_context(JsonlAppender(out_dir / 'reward_status.jsonl'))
+            grader = stack.enter_context(Grader(workers=cfg.get('reward_workers', 4)))
             reward = FinalAnswerReward(tok, grader, journal, last_box_fallback=cfg.get('last_box_fallback', True))
             trainer_cls = GRPOTrainer
             extra = {}
@@ -323,10 +335,7 @@ def _run(a, cfg, ws, out_dir):
         )
         if mmr_cfg:
             reward.eos.update(trainer.eos_token_ids)
-        try:
-            trainer.train(resume_from_checkpoint=str(checkpoint) if checkpoint else None)
-        finally:
-            journal.close()
+        trainer.train(resume_from_checkpoint=str(checkpoint) if checkpoint else None)
 
         adapter_dir = out_dir / 'adapter'
         trainer.save_model(str(adapter_dir))

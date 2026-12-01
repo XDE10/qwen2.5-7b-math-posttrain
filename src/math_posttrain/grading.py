@@ -18,7 +18,7 @@ import os
 import re
 from collections import Counter
 
-GRADER_VERSION = 'final-segment-last-box/math-verify-0.9.0-r4'
+GRADER_VERSION = 'final-segment-last-box/math-verify-0.9.0-r5'
 _BOX = re.compile(r'\\(?:boxed|fbox)\s*\{')
 MAX_BOX_MARKERS = 256
 
@@ -51,6 +51,7 @@ def boxed_contents(text: str) -> list:
     matches = iter(_BOX.finditer(text))
     match = next(matches, None)
     depth = 0
+    backslashes = 0
     i = 0
     while i < len(text):
         if match is not None and i == match.start():
@@ -62,19 +63,25 @@ def boxed_contents(text: str) -> list:
             out.append(None)
             active.append((slot, match.end(), depth))
             depth += 1  # The marker's opening brace is part of the regex match.
+            backslashes = 0
             i = match.end()
             match = next(matches, None)
             continue
-        if text[i] == '\\' and i + 1 < len(text) and text[i + 1] in '{}':
-            i += 2
+        ch = text[i]
+        if ch == '\\':
+            backslashes += 1
+            i += 1
             continue
-        if text[i] == '{':
-            depth += 1
-        elif text[i] == '}':
-            depth -= 1
-            if active and active[-1][2] == depth:
-                slot, start, _ = active.pop()
-                out[slot] = text[start:i]
+        escaped = (backslashes % 2 == 1)
+        backslashes = 0
+        if not escaped:
+            if ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+                if active and active[-1][2] == depth:
+                    slot, start, _ = active.pop()
+                    out[slot] = text[start:i]
         i += 1
     return [box for box in out if box is not None]
 
@@ -99,8 +106,10 @@ def clean_reference(reference) -> str:
 
 def normalize_answer(answer: str) -> str:
     """Cheap canonical form used only to group identical answers before Math-Verify comparisons."""
-    s = answer.strip().strip('.').strip()
-    s = re.sub(r'\\(?:left|right|displaystyle|!|,|;|:)', '', s)
+    s = answer.strip()
+    if len(s) > 1 and s.endswith('.') and not s.endswith('..'):
+        s = s[:-1].strip()
+    s = re.sub(r'\\(?:left|right|displaystyle)(?![a-zA-Z])|\\[!,:;]', '', s)
     s = s.replace('\\dfrac', '\\frac').replace('\\tfrac', '\\frac').replace('$', '')
     return re.sub(r'\s+', '', s)
 
@@ -164,6 +173,7 @@ def grade_text(text: str, reference, inner_timeout: float = 5.0, strict: bool = 
         raw_candidates = [(default_how, tail)]
     failure = None
     parsed_any = False
+    parsed_default = None
     for cand_how, cand_str in raw_candidates:
         try:
             if cand_how == 'no_box_fallback':
@@ -188,10 +198,12 @@ def grade_text(text: str, reference, inner_timeout: float = 5.0, strict: bool = 
         if not prediction:
             continue
         parsed_any = True
+        pred_full = cand_str or ''
+        display_limit = 200 if cand_how == 'no_box_fallback' else 500
+        if parsed_default is None:
+            parsed_default = (cand_how, pred_full[:display_limit], pred_full)
         try:
             if mv.verify(gold, prediction, timeout_seconds=t, raise_on_error=True):
-                pred_full = cand_str or ''
-                display_limit = 200 if cand_how == 'no_box_fallback' else 500
                 return {
                     'status': 'correct', 'how': cand_how,
                     'pred': pred_full[:display_limit], 'pred_full': pred_full,
@@ -205,11 +217,13 @@ def grade_text(text: str, reference, inner_timeout: float = 5.0, strict: bool = 
     if not parsed_any:
         return {
             'status': 'no_answer', 'how': default_how,
-            'pred': default_shown, 'pred_full': default_full,
+            'pred': default_shown[:500] if default_shown else default_shown,
+            'pred_full': default_full,
         }
+    wrong_how, wrong_shown, wrong_full = parsed_default
     return {
-        'status': 'wrong', 'how': default_how,
-        'pred': (default_shown or '')[:500], 'pred_full': default_full or '',
+        'status': 'wrong', 'how': wrong_how,
+        'pred': wrong_shown, 'pred_full': wrong_full,
     }
 
 
@@ -218,10 +232,8 @@ def equivalent(a: str, b: str, inner_timeout: float = 5.0) -> bool:
         return True
     mv = _math_verify()
     t = _timeout(inner_timeout)
-    pa = mv.parse('\\boxed{' + a + '}', extraction_config=[mv.LatexExtractionConfig()],
-                  parsing_timeout=t, raise_on_error=True)
-    pb = mv.parse('\\boxed{' + b + '}', extraction_config=[mv.LatexExtractionConfig()],
-                  parsing_timeout=t, raise_on_error=True)
+    pa = _parse_gold(mv, a, t)
+    pb = _parse_gold(mv, b, t)
     if not pa or not pb:
         raise EquivalenceError('could not parse both answers')
     return bool(mv.verify(pa, pb, timeout_seconds=t, raise_on_error=True))

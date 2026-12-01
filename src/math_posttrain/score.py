@@ -259,7 +259,7 @@ def main() -> None:
             p.error(f'Unknown benchmark(s) in {bench_dir}: {", ".join(sorted(missing))}')
         paths = [path for path in paths if path.stem in names]
 
-    benchmarks = {path.stem: {r['sample_id']: r for r in read_jsonl(path)} for path in paths}
+    benchmarks = {path.stem: {r['sample_id']: r for r in read_jsonl(path, tolerate_torn_tail=False)} for path in paths}
     bench_hashes = {path.stem: sha256_file(path) for path in paths}
     order = list(benchmarks)
     tags = a.tags.split(',') if a.tags else sorted(p.name for p in evals.iterdir() if p.is_dir())
@@ -340,7 +340,11 @@ def main() -> None:
 
     comparisons, per_problem = [], []
     for pair in a.compare:
-        left, right = pair.split(':')
+        parts = pair.split(':')
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            p.error(f'Invalid --compare pair {pair!r}; expected `LEFT:RIGHT`')
+        left, right = parts[0].strip(), parts[1].strip()
+        pair_before = len(comparisons)
         for name in order + (['competition'] if set(COMPETITION) <= benchmarks.keys() else []):
             if name == 'competition':
                 if not all(n in table.get(left, {}) and n in table.get(right, {}) for n in COMPETITION):
@@ -381,6 +385,8 @@ def main() -> None:
                     'protocol_notes': notes,
                     **paired_bootstrap(la, ra),
                 })
+        if len(comparisons) == pair_before:
+            log(f'WARNING: --compare {left}:{right} produced no paired benchmarks (check --tags and scored outputs)')
 
     lines = [
         '# Evaluation Results (mean@n %, ±95% CI half-width / mean output tokens)', '',
