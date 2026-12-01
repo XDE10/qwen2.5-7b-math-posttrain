@@ -140,7 +140,7 @@ bash scripts/run_train_grpo.sh grpo/dapo_16k.json    # 或 DAPO-GRPO 配置
 
 ## 开源协议、致谢与引用
 
-- **代码协议**：本仓库代码基于 [Apache License 2.0](LICENSE) 开源。Copyright 2026 XDE10.
+- **代码协议**：本仓库代码基于 [MIT License](LICENSE) 开源。Copyright 2026 XDE10.
 - **上游模型与数据集**：基于 [`Qwen/Qwen2.5-7B-Instruct`](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct)（Apache-2.0）及公开数据集与评测集（`simplescaling/s1K-1.1`、`Elliott/Openr1-Math-46k-8192`、`HuggingFaceH4/MATH-500`、`HuggingFaceH4/aime_2024`、`math-ai/aime25`、`math-ai/amc23`、`openai/gsm8k`）构建，使用相关权重和数据时请遵守各自原始许可协议。
 - **开源生态**：感谢 `vLLM`、`TRL`、`PEFT`、`DeepSpeed`、`Liger-Kernel` 与 `Math-Verify` 等开源社区项目。
 
@@ -295,7 +295,7 @@ See the [contribution guide](.github/CONTRIBUTING.md) for development checks and
 
 ## License, Acknowledgements & Citation
 
-- **Code License**: Released under the [Apache License 2.0](LICENSE). Copyright 2026 XDE10.
+- **Code License**: Released under the [MIT License](LICENSE). Copyright 2026 XDE10.
 - **Upstream Models & Datasets**: Built upon [`Qwen/Qwen2.5-7B-Instruct`](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct) (Apache-2.0) and public benchmarks/datasets (`simplescaling/s1K-1.1`, `Elliott/Openr1-Math-46k-8192`, `HuggingFaceH4/MATH-500`, `HuggingFaceH4/aime_2024`, `math-ai/aime25`, `math-ai/amc23`, `openai/gsm8k`); please follow each upstream resource's respective license.
 - **Tooling**: Powered by `vLLM`, `TRL`, `PEFT`, `DeepSpeed`, `Liger-Kernel`, and `Math-Verify`.
 

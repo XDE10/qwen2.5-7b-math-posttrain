@@ -33,7 +33,7 @@ Operational guide for autonomous AI coding and deployment agents working in `qwe
 | `configs/` | `eval.json`, `deepspeed_zero2.json`, `decontam_review.json`, `train/*.json`, `grpo/*.json` |
 | `scripts/` | One-click bash wrappers: `run_eval.sh`, `run_train_qfft.sh`, `run_train_grpo.sh` |
 | `tests/` | Fast unit & zero-GPU E2E tests (`test_pipeline.py`, `test_mmr_grpo.py`) |
-| `LICENSE` | Apache License 2.0 |
+| `LICENSE` | MIT License |
 | `.github/workflows/ci.yml` | CPU CI workflow (`doctor`, `pytest`, offline fake eval entrypoint check) |
 
 ## 3. Environment Setup Matrix
