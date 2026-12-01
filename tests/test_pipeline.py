@@ -7,7 +7,7 @@ import sys
 import types
 import pytest
 
-from math_posttrain import cli, decontam, formats, grading, metrics, models, prepare_data, score
+from math_posttrain import cli, dataset_download, decontam, formats, grading, metrics, models, prepare_data, score
 from math_posttrain.common import (
     JsonlAppender, REQUIREMENTS_DIR, ROOT, get_config_dir, load_config, read_json, read_jsonl, sha256_file,
     write_json, write_jsonl, write_text_atomic,
@@ -71,32 +71,42 @@ def test_stage_requirements_cover_auto_data_prep():
         assert 'pandas' in raw and 'pyarrow' in raw, f'{name} must include pandas & pyarrow for auto data prep'
 
 
-def test_pinned_download_is_chunked_bounded_and_preserves_valid_bytes(monkeypatch):
+def test_pinned_download_is_chunked_bounded_and_preserves_valid_bytes(tmp_path, monkeypatch):
     valid = b'pinned dataset bytes'
     valid_response = _FakeDownloadResponse(valid)
     oversized_response = _FakeDownloadResponse(valid + b'!')
     responses = iter((valid_response, oversized_response))
-    monkeypatch.setattr(prepare_data.urllib.request, 'urlopen', lambda *args, **kwargs: next(responses))
-    spec = {
-        'repo': 'owner/dataset',
-        'revision': 'a' * 40,
-        'file': 'data.jsonl',
-        'sha256': prepare_data.sha256_bytes(valid),
-        'max_bytes': len(valid),
-    }
+    monkeypatch.setattr(dataset_download.urllib.request, 'urlopen', lambda *args, **kwargs: next(responses))
+    body_path, error_path = tmp_path / 'body', tmp_path / 'error'
 
-    assert prepare_data.download_pinned(spec) == valid
-    assert all(0 < size <= prepare_data.DOWNLOAD_CHUNK_BYTES for size in valid_response.read_sizes)
-    with pytest.raises(RuntimeError, match='byte limit'):
-        prepare_data.download_pinned({**spec, 'sha256': prepare_data.sha256_bytes(valid + b'!')})
+    dataset_download._download_to_file('unused', 'test', prepare_data.sha256_bytes(valid),
+                                       len(valid), 1, body_path, error_path)
+    assert body_path.read_bytes() == valid
+    assert not error_path.exists()
+    assert all(0 < size <= dataset_download.DOWNLOAD_CHUNK_BYTES for size in valid_response.read_sizes)
+
+    dataset_download._download_to_file('unused', 'test', prepare_data.sha256_bytes(valid + b'!'),
+                                       len(valid), 1, body_path, error_path)
+    assert 'byte limit' in error_path.read_text(encoding='utf-8')
     assert oversized_response.offset == len(valid) + 1
 
 
-def test_pinned_download_enforces_cumulative_deadline(monkeypatch):
-    response = _FakeDownloadResponse(b'late')
-    clock = iter((0.0, 0.0, prepare_data.DOWNLOAD_DEADLINE_SECONDS + 1.0))
-    monkeypatch.setattr(prepare_data.time, 'monotonic', lambda: next(clock))
-    monkeypatch.setattr(prepare_data.urllib.request, 'urlopen', lambda *args, **kwargs: response)
+def _slow_download_worker(*args):
+    import os
+    import time
+    from pathlib import Path
+
+    Path(os.environ['TEST_DOWNLOAD_WORKER_READY']).touch()
+    time.sleep(30)
+
+
+def test_pinned_download_enforces_deadline_while_worker_is_blocked(tmp_path, monkeypatch):
+    import time
+
+    ready = tmp_path / 'download-worker-ready'
+    monkeypatch.setenv('TEST_DOWNLOAD_WORKER_READY', str(ready))
+    monkeypatch.setattr(dataset_download, '_download_to_file', _slow_download_worker)
+    monkeypatch.setattr(dataset_download, 'DOWNLOAD_DEADLINE_SECONDS', 5)
     spec = {
         'repo': 'owner/dataset',
         'revision': 'a' * 40,
@@ -104,8 +114,24 @@ def test_pinned_download_enforces_cumulative_deadline(monkeypatch):
         'sha256': prepare_data.sha256_bytes(b'late'),
     }
 
+    started = time.monotonic()
     with pytest.raises(RuntimeError, match='deadline'):
         prepare_data.download_pinned(spec)
+    assert ready.is_file()
+    assert time.monotonic() - started < 15
+
+
+def test_pinned_download_spawn_verifies_digest(tmp_path, monkeypatch):
+    spec = {'repo': 'owner/dataset', 'revision': 'a' * 40, 'file': 'data.jsonl'}
+    path = tmp_path / 'datasets' / spec['repo'] / 'resolve' / spec['revision'] / spec['file']
+    path.parent.mkdir(parents=True)
+    payload = b'{"answer":"4"}\n'
+    path.write_bytes(payload)
+    monkeypatch.setenv('HF_ENDPOINT', tmp_path.as_uri())
+
+    assert prepare_data.download_pinned({**spec, 'sha256': prepare_data.sha256_bytes(payload)}) == payload
+    with pytest.raises(RuntimeError, match='sha256 .* != pinned'):
+        prepare_data.download_pinned({**spec, 'sha256': '0' * 64})
 
 
 def test_dtype_kwarg_adapts_to_transformers_version(monkeypatch):
@@ -449,6 +475,75 @@ def test_long_prediction_display_does_not_change_majority_clustering(tmp_path, m
     scored = read_jsonl(out_dir / 'scored.jsonl')
     assert {row['pred'] for row in scored} == {shared_prefix}
     assert [row['pred_full'] for row in scored] == [correct_answer, wrong_answer, wrong_answer]
+
+
+def test_equivalence_worker_distinguishes_failure_from_non_equivalence(monkeypatch):
+    pytest.importorskip('math_verify')
+    from math_verify.errors import TimeoutException
+
+    assert grading._equiv_task(('4', '5', 5)) is False
+    assert grading._equiv_task((r'\frac{1}{2}', '0.5', 5)) is True
+
+    class Verifier:
+        LatexExtractionConfig = staticmethod(dict)
+        error = TimeoutException()
+
+        def parse(self, _text, *, raise_on_error, **_kwargs):
+            assert raise_on_error
+            return [1]
+
+        def verify(self, _a, _b, *, raise_on_error, **_kwargs):
+            assert raise_on_error
+            raise self.error
+
+    verifier = Verifier()
+    monkeypatch.setattr(grading, '_math_verify', lambda: verifier)
+    assert grading._equiv_task(('4', '5', 5)) == 'Math-Verify comparison timed out'
+    verifier.error = ValueError('comparison failed')
+    assert grading._equiv_task(('4', '5', 5)) == 'ValueError: comparison failed'
+
+
+@pytest.mark.parametrize('require_gradable', [False, True])
+def test_majority_worker_timeout_invalidates_summary_but_preserves_draw_cache(tmp_path, require_gradable):
+    class GraderWithoutPool(grading.Grader):
+        inner_timeout = 5
+        timed_out = True
+
+        def __init__(self):
+            self.grade_calls = 0
+
+        def grade_many(self, items, strict=False):
+            self.grade_calls += 1
+            return [{'status': 'correct' if text == answer else 'wrong', 'pred_full': text}
+                    for text, answer in items]
+
+        def _map(self, _func, payloads, on_timeout):
+            assert len(payloads) == 1
+            return [on_timeout if self.timed_out else False]
+
+    grader = GraderWithoutPool()
+    write_jsonl(tmp_path / 'raw.jsonl', [
+        {'sample_id': 'p/0', 'draw': draw, 'text': text, 'tokens': 10, 'finish_reason': 'stop'}
+        for draw, text in enumerate(('4', '5', '5'))
+    ])
+    summary_path = tmp_path / 'summary.json'
+    failure_path = tmp_path / 'score_failure.json'
+    write_json(summary_path, {'maj_at_n': 1.0})
+    rows = {'p/0': {'sample_id': 'p/0', 'answer': '4', 'problem': '2+2'}}
+
+    with pytest.raises(grading.EquivalenceError, match=r'maj@n failed for p/0.*worker timed out'):
+        score.score_one(grader, tmp_path, rows, require_gradable=require_gradable)
+    assert not summary_path.exists()
+    assert len(read_jsonl(tmp_path / 'scored.jsonl')) == 3
+    failure = read_json(failure_path)
+    assert failure['phase'] == 'majority_equivalence'
+    assert failure['sample_id'] == 'p/0'
+
+    grader.timed_out = False
+    recovered = score.score_one(grader, tmp_path, rows, require_gradable=require_gradable)
+    assert recovered['maj_at_n'] == 0.0
+    assert grader.grade_calls == 1
+    assert not failure_path.exists()
 
 
 def test_score_benchmark_hash_mismatch_and_cache_invalidation(tmp_path):

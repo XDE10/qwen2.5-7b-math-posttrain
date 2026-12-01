@@ -94,7 +94,7 @@ bash scripts/run_eval.sh qfft_r1 qfft_r1 full
 math-posttrain score --tags qfft_r1,base --compare qfft_r1:base --per-problem
 ```
 
-All evaluated prompts are checked against the target tokenizer. vLLM generation records its execution settings, including the requested attention backend. Use a new tag when those settings change or when continuing a vLLM run whose saved identity predates these fields. Scoring reports unresolved verifier failures in `score_failure.json` and stops before computing accuracy. The one-click wrapper also checks draw coverage.
+All evaluated prompts are checked against the target tokenizer. vLLM generation records its execution settings, including the requested attention backend. Use a new tag when those settings change or when continuing a vLLM run whose saved identity predates these fields. Scoring stops if grading or a `maj@n` equivalence comparison fails. It records the failure in `score_failure.json` and removes the affected benchmark summary. The one-click wrapper also checks draw coverage. Each pinned dataset download has a 300-second total deadline.
 
 ### 4. One-Click Single-GPU Training (Auto-Fetch & 13-Gram Decontaminate Data)
 
@@ -251,7 +251,7 @@ bash scripts/run_eval.sh qfft_r1 qfft_r1 full
 math-posttrain score --tags qfft_r1,base --compare qfft_r1:base --per-problem
 ```
 
-评测会用目标 tokenizer 校验所有待评测提示。vLLM 生成会记录执行配置，包括指定的 attention backend。变更执行配置或重跑尚未记录这些字段的旧 vLLM 评测时，请使用新 tag。判分器故障在 `score_failure.json` 中记录，评分会在计算准确率前停止。一键脚本还会检查抽样覆盖。
+评测会用目标 tokenizer 校验所有待评测提示。vLLM 生成会记录执行配置，包括指定的 attention backend。变更执行配置或重跑尚未记录这些字段的旧 vLLM 评测时，请使用新 tag。单条判分或 `maj@n` 等价比较失败时，评分会停止，将故障写入 `score_failure.json`，并移除受影响评测集的摘要。一键脚本还会检查抽样覆盖。每个固定版本的数据集文件都有 300 秒的下载总时限。
 
 ### 4. 一键训练（自动从 Hugging Face 拉取公开数据并执行 13-gram 去污）
 

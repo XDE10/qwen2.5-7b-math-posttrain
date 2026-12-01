@@ -14,7 +14,7 @@ from math_posttrain.common import (
     log, now_iso, read_json, read_jsonl, sha256_file, sha256_text, workspace, write_json, write_jsonl,
     write_text_atomic,
 )
-from math_posttrain.grading import GRADER_VERSION, Grader, clean_reference
+from math_posttrain.grading import GRADER_VERSION, EquivalenceError, Grader, clean_reference
 from math_posttrain.metrics import bootstrap_ci, budget_curve, paired_bootstrap, reflection_count, summarize, tail_repetition
 
 COMPETITION = ('aime24', 'aime25', 'amc23')
@@ -148,17 +148,24 @@ def score_one(grader: Grader, out_dir: Path, rows: dict, *, benchmark_sha256: st
             ],
         })
         raise RuntimeError(f'{out_dir}: {len(ungradable)} unscorable generations (status_counts={status_counts})')
-    failure_path.unlink(missing_ok=True)
-
     by_problem = {}
     for r in records:
         by_problem.setdefault(r['sample_id'], []).append(r)
     majority = {}
     for sid, group in by_problem.items():
         if len(group) > 1:
-            cluster = grader.majority_cluster([
-                g['pred_full'] if g['status'] in ('correct', 'wrong') else None for g in group
-            ])
+            try:
+                cluster = grader.majority_cluster([
+                    g['pred_full'] if g['status'] in ('correct', 'wrong') else None for g in group
+                ])
+            except EquivalenceError as error:
+                summary_path.unlink(missing_ok=True)
+                write_json(failure_path, {
+                    'failed': now_iso(), 'grader': GRADER_VERSION, 'strict': bool(strict),
+                    'phase': 'majority_equivalence', 'sample_id': sid, 'error': str(error),
+                    'status_counts': status_counts, 'how_counts': how_counts,
+                })
+                raise EquivalenceError(f'{out_dir}: maj@n failed for {sid}: {error}') from error
             # Every gradable member's status was independently verified from this complete value.
             majority[sid] = bool(cluster) and group[cluster[0]]['status'] == 'correct'
 
@@ -187,6 +194,7 @@ def score_one(grader: Grader, out_dir: Path, rows: dict, *, benchmark_sha256: st
         how_counts=how_counts,
     )
     write_json(summary_path, summary)
+    failure_path.unlink(missing_ok=True)
     return summary
 
 

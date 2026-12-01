@@ -27,6 +27,10 @@ class BoxExtractionLimitError(ValueError):
     """Raised when model output exceeds the bounded box-extraction budget."""
 
 
+class EquivalenceError(RuntimeError):
+    """A comparison could not determine whether two answers are equivalent."""
+
+
 def final_segment(text: str, strict: bool = False) -> str:
     # Local copy keeps worker start-up light; must match formats.final_segment.
     i = text.rfind('<|im_start|>answer')
@@ -214,9 +218,13 @@ def equivalent(a: str, b: str, inner_timeout: float = 5.0) -> bool:
         return True
     mv = _math_verify()
     t = _timeout(inner_timeout)
-    pa = mv.parse('\\boxed{' + a + '}', extraction_config=[mv.LatexExtractionConfig()], parsing_timeout=t)
-    pb = mv.parse('\\boxed{' + b + '}', extraction_config=[mv.LatexExtractionConfig()], parsing_timeout=t)
-    return bool(pa and pb and mv.verify(pa, pb, timeout_seconds=t))
+    pa = mv.parse('\\boxed{' + a + '}', extraction_config=[mv.LatexExtractionConfig()],
+                  parsing_timeout=t, raise_on_error=True)
+    pb = mv.parse('\\boxed{' + b + '}', extraction_config=[mv.LatexExtractionConfig()],
+                  parsing_timeout=t, raise_on_error=True)
+    if not pa or not pb:
+        raise EquivalenceError('could not parse both answers')
+    return bool(mv.verify(pa, pb, timeout_seconds=t, raise_on_error=True))
 
 
 def _worker_init() -> None:
@@ -257,10 +265,14 @@ def _grade_task(args):
 
 def _equiv_task(args):
     a, b, inner = args
+    from math_verify.errors import TimeoutException
+
     try:
         return equivalent(a, b, inner)
-    except Exception:
-        return False
+    except TimeoutException:
+        return 'Math-Verify comparison timed out'
+    except Exception as error:
+        return f'{type(error).__name__}: {error}'[:300]
 
 
 class Grader:
@@ -341,9 +353,13 @@ class Grader:
         ]
         return self._map(_grade_task, payloads, {'status': 'timeout'})
 
-    def equivalent_many(self, pairs) -> list:
+    def equivalent_many(self, pairs) -> list[bool]:
         payloads = [(a, b, self.inner_timeout) for a, b in pairs]
-        return self._map(_equiv_task, payloads, False)
+        results = self._map(_equiv_task, payloads, 'comparison worker timed out')
+        for index, result in enumerate(results, start=1):
+            if isinstance(result, str):
+                raise EquivalenceError(f'answer pair {index}/{len(results)}: {result}')
+        return results
 
     def majority_cluster(self, predictions: list):
         """Index list of the plurality answer cluster (answers merged by Math-Verify equivalence)."""
