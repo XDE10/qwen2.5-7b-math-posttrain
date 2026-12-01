@@ -41,7 +41,7 @@
 
 > **历史发布权重与当前公开配方边界**：详见 [`results/provenance.json`](results/provenance.json)。Hugging Face 已发布权重（`qfft_r1`、`mmr50_lora`）使用历史冻结的 v93 输入训练（1,000 条去污补齐 s1K-1.1，归档登记 `data_sha256: 047df3c8...`；400 条审校 OpenR1 冻结集 `52914cf8...`，见 commit `85f98e3`）。当前仓库一键脚本保持纯公开极简配方：`prepare-data --sft` 产出 **996 条**纯去重 s1K-1.1、`prepare-data --rl` 从固定 revision `bd025079093a` 确定性构建 400 题池、`configs/grpo/dapo_16k.json` 为更新后的 `token_mask` 示例配置（区别于历史 30 步 `sequence_mask` 试点）。
 
-详细评测对照、溯源清单与技术复盘见 [`results/eval_summary.md`](results/eval_summary.md)、[`results/provenance.json`](results/provenance.json) 与 [实验报告](results/experiment_report.md)。
+详细评测对照与溯源清单见 [`results/eval_summary.md`](results/eval_summary.md) 和 [`results/provenance.json`](results/provenance.json)。
 
 ---
 
@@ -123,7 +123,7 @@ bash scripts/run_train_grpo.sh grpo/dapo_16k.json    # 或 DAPO-GRPO 配置
 
 同日也在 Colab G4（NVIDIA RTX PRO 6000 Blackwell Server Edition）上用 `f45891a` 通过了同样的最小模型验收。QFFT 续跑后权重再次与不中断对照完全一致，LoRA 合并的最大 logits 差值相同，vLLM 使用 `TRITON_ATTN` 完成了生成、补抽和 Math-Verify 评分。
 
-这次验收覆盖最小模型的执行链路。完整 7B 训练与续跑、公开发布的 7B 基座和 adapter 配对、监督 SFT 与 GRPO/MMR 训练入口、正式 32K 评测准确率均未纳入本次验收。[实验报告](results/experiment_report.md#42-gpu-实机验收)
+这次验收覆盖最小模型的执行链路。完整 7B 训练与续跑、公开发布的 7B 基座和 adapter 配对、监督 SFT 与 GRPO/MMR 训练入口、正式 32K 评测准确率均未纳入本次验收。
 
 开发自检与离线评测请见 [贡献指南](.github/CONTRIBUTING.md)。
 
@@ -196,7 +196,7 @@ All models share identical prompt tokens, native 32K RoPE (no YaRN; `qwen_math` 
 
 > **Published Checkpoints vs. Clean Public Recipes**: See [`results/provenance.json`](results/provenance.json). The published Hugging Face weights (`qfft_r1`, `mmr50_lora`) were trained on historical frozen v93 inputs (1,000-row replaced s1K-1.1 with registered `data_sha256: 047df3c8...`; 400-row approved OpenR1 draw `52914cf8...` at commit `85f98e3`). For clone-and-run cleanliness, the default public scripts build **996** drop-only decontaminated s1K-1.1 rows and a deterministic pinned-revision OpenR1 RL pool (`bd025079093a`), and `configs/grpo/dapo_16k.json` is an updated `token_mask` example distinct from the historical 30-step `sequence_mask` pilot.
 
-See [`results/eval_summary.md`](results/eval_summary.md), [`results/provenance.json`](results/provenance.json), and the [experiment report](results/experiment_report.md) (in Chinese) for full tables, provenance, and technical analysis.
+See [`results/eval_summary.md`](results/eval_summary.md) and [`results/provenance.json`](results/provenance.json) for full tables and provenance.
 
 ---
 
@@ -278,7 +278,7 @@ On 2026-11-30, the manual GPU check passed on one NVIDIA L4 using commit `1717a2
 
 The same small-model checks passed on a Colab G4 (NVIDIA RTX PRO 6000 Blackwell Server Edition) at `f45891a`. The final QFFT weights again matched the uninterrupted control exactly, the LoRA merge had the same maximum logit difference, and vLLM passed generation, draw recovery, and Math-Verify scoring with `TRITON_ATTN`.
 
-This check covered the small-fixture execution paths. Full-size 7B training and resume, the published 7B weight and adapter pair, the supervised SFT and GRPO/MMR training paths, and formal 32K benchmark accuracy remain outside its scope. [Experiment report](results/experiment_report.md#42-gpu-实机验收)
+This check covered the small-fixture execution paths. Full-size 7B training and resume, the published 7B weight and adapter pair, the supervised SFT and GRPO/MMR training paths, and formal 32K benchmark accuracy remain outside its scope.
 
 See the [contribution guide](.github/CONTRIBUTING.md) for development checks and the offline evaluation example.
 
