@@ -6,7 +6,7 @@
 
 ## 1. 数据构建、去污与双轨溯源边界
 
-- **历史发布权重输入 vs. 当前公开配方（双轨显式分离，详见 [`results/provenance.json`](../results/provenance.json)）**：
+- **历史发布权重输入 vs. 当前公开配方（双轨显式分离，详见 [`results/provenance.json`](provenance.json)）**：
   - **已发布 `R1 QFFT-750` 监督集（1,000 条，历史冻结 v93）**：以 `simplescaling/s1K-1.1` 为基础，对 5 个正式评测集执行规范化 13-gram + 序列相似度（≥0.6）去污与逐对人工复核（见 [`configs/decontam_review.json`](../configs/decontam_review.json)），共识别 4 条 MATH-500 重复题（3 条精确重复于 v57 替换，1 条近重复 `s1k11/row/0918` 于 v93 替换）构成 1,000 条训练集；其归档身份文件（`p1_model_identity.json`，SHA-256 `6d2dc170...`）登记的输入 `data_sha256` 为 `047df3c8a897ccdfb3f6c632e2aba172f52ee4438eaee61c65e1e23e93c5a4d9`（历史登记值，原始 1,000 条 JSONL 未随公开仓分发）。
   - **当前公开极简 SFT/QFFT 配方（996 条）**：当前仓库 `math-posttrain prepare-data --sft` 直接剔除上述 4 条重复题而不引入历史补题表，确定性产出 **996 条**干净轨迹。
   - **已发布 `MMR-50` 题池 vs. 当前公开 RL 配方**：历史 `MMR-50` 使用提交 `85f98e3` 中 `mmr_openr1_approval.json` 冻结的 400 题（登记 `sha256: 52914cf8...`，含 5 处人工修复与 1 次替换）；历史 DAPO 30 步试点使用 1,551 题池（918 中等题 + 633 E0 难题）与 `sequence_mask`。当前公开仓库 `prepare-data --rl` 从固定 revision `Elliott/Openr1-Math-46k-8192@bd025079093a` 确定性去污构建 400 题池并落盘 `rl_pool.manifest.json`，`configs/grpo/dapo_16k.json` 为更新后的 `token_mask` 示例配置，与历史试点分别命名区分。
