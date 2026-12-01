@@ -125,6 +125,8 @@ def main() -> None:
     a = p.parse_args()
     if a.allow_legacy_resume and not a.resume:
         p.error('--allow-legacy-resume requires --resume')
+    if a.max_steps is not None and a.max_steps <= 0:
+        p.error('--max-steps must be a positive integer')
 
     cfg = load_config(a.config)
     ws = workspace()
@@ -151,7 +153,7 @@ def _run(a, cfg, ws, out_dir):
         pre_identity['deepspeed_sha256'] = sha256_file(get_config_dir() / cfg['deepspeed'])
     check_resume(out_dir, checkpoint, pre_identity, allow_legacy=a.allow_legacy_resume)
 
-    rows = sorted(read_jsonl(data_path), key=lambda r: r.get('index', 0))
+    rows = sorted(read_jsonl(data_path, tolerate_torn_tail=False), key=lambda r: r.get('index', 0))
     model_spec = a.model or cfg.get('init_model', 'base')
     model_path = resolve_model(model_spec)
     full_identity = {

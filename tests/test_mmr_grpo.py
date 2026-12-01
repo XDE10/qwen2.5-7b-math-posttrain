@@ -338,7 +338,9 @@ def test_dapo_prompt_length_guard_and_train_wrappers_skip_prepare(tmp_path, bash
         env = dict(**__import__('os').environ, PYTHON='echo', MATH_POSTTRAIN_DATA_DIR=str(tmp_path / 'empty_data'))
         for script, extra in (
             ('run_train_qfft.sh', ['--resume', '--data', str(tmp_path / 'custom.jsonl')]),
+            ('run_train_qfft.sh', ['--help']),
             ('run_train_grpo.sh', ['--resume', '--pool', str(tmp_path / 'custom.jsonl')]),
+            ('run_train_grpo.sh', ['--help']),
         ):
             res = subprocess.run(
                 [bash, str(ROOT / 'scripts' / script), *extra],
@@ -376,3 +378,42 @@ def test_mmr_reward_groups_and_format_scoring():
     assert scores[0] > scores[1]
     assert metrics['reward/correct_frac'] == 0.5
     assert metrics['reward/format_frac'] == 1.0
+    assert metrics['reward/grader_error_frac'] == 0.0
+
+
+def test_mmr_reward_isolates_parse_and_verify_failures(monkeypatch):
+    pytest.importorskip('math_verify')
+    from math_verify.errors import TimeoutException
+    from math_posttrain.mmr_grpo import MmrReward
+
+    class _Tok:
+        eos_token_id = 151645
+        pad_token_id = 151643
+
+    cfg = load_config('grpo/mmr_dr50.json')
+    cfg['num_generations'] = 2
+    embed = lambda texts: np.eye(len(texts), dtype=np.float32)  # noqa: E731
+    reward = MmrReward(_Tok(), cfg, embed)
+
+    orig_parse = reward.mv.parse
+
+    def _flaky_parse(text, *args, **kwargs):
+        if 'TRIGGER_TIMEOUT' in text:
+            raise TimeoutException('parse timeout')
+        return orig_parse(text, *args, **kwargs)
+
+    monkeypatch.setattr(reward.mv, 'parse', _flaky_parse)
+    metrics = {}
+    scores = reward(
+        completions=[
+            [{'content': 'TRIGGER_TIMEOUT\n</think>\n<answer>\\boxed{1}</answer>'}],
+            [{'content': 'work\n</think>\n<answer>\\boxed{42}</answer>'}],
+        ],
+        completion_ids=[[1, 2, 151645], [1, 2, 151645]],
+        reference_answer=['42', '42'],
+        sample_id=['p/0', 'p/0'],
+        log_metric=lambda k, v: metrics.__setitem__(k, v),
+    )
+    assert scores[0] is None
+    assert scores[1] is not None and scores[1] > 2.0
+    assert metrics['reward/grader_error_frac'] == 0.5

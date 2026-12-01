@@ -201,7 +201,12 @@ def main() -> None:
 def _generate(a, cfg, ws, tag, evals_root):
     ev = cfg['eval']
     suite = suite_spec(a.suite, cfg)
-    names = a.benchmarks.split(',') if a.benchmarks else list(suite)
+    names = (
+        list(dict.fromkeys(n.strip() for n in a.benchmarks.split(',') if n.strip()))
+        if a.benchmarks else list(suite)
+    )
+    if not names:
+        raise ValueError('--benchmarks must specify at least one benchmark name')
     bench_dir = Path(a.bench_dir) if a.bench_dir else ws.benchmarks
 
     missing = [n for n in names if not (bench_dir / f'{n}.jsonl').is_file()]
@@ -272,7 +277,7 @@ def _generate(a, cfg, ws, tag, evals_root):
     if model_tok is not None:
         verify_qwen_tokenizer_compat(tok, model_tok, [ids for _, _, _, rows in prepared for _, ids in rows])
 
-    jobs, answers, plans = [], {}, {}
+    validated = []
     for name, path, spec, rows in prepared:
         max_tokens = spec.get('max_tokens')
         out_dir = evals_root / tag / name
@@ -315,30 +320,44 @@ def _generate(a, cfg, ws, tag, evals_root):
                 )
             if old_proto != protocol:
                 raise RuntimeError(f'{id_path}: protocol differs from existing outputs; choose another --tag')
-        write_json(id_path, {'protocol': protocol, 'protocol_sha256': sha256_json(protocol), 'updated': now_iso()})
 
-        if existing:
-            write_jsonl(raw_path, list(existing.values()))
-        done = set(existing)
-        expected = 0
+        expected_keys = set()
+        bench_jobs = []
         for row, ids in rows:
-            answers[row['sample_id']] = row['answer']
             budget = max_len - len(ids)
             if max_tokens:
                 budget = min(budget, max_tokens)
             if budget < 256:
                 raise RuntimeError(f"{row['sample_id']}: prompt leaves only {budget} tokens")
             for draw in range(spec['n']):
-                expected += 1
-                if (row['sample_id'], draw) in done:
-                    continue
-                jobs.append({
-                    'benchmark': name, 'sample_id': row['sample_id'], 'draw': draw,
-                    'seed': draw_seed(ev['seed'], row['sample_id'], draw),
-                    'prompt_ids': ids, 'max_tokens': budget,
-                })
-        plans[name] = {'expected': expected, 'raw': raw_path, 'out_dir': out_dir}
-        log(f'{tag}/{name}: {expected} generations planned, {len(done)} already saved')
+                key = (row['sample_id'], draw)
+                expected_keys.add(key)
+                if key not in existing:
+                    bench_jobs.append({
+                        'benchmark': name, 'sample_id': row['sample_id'], 'draw': draw,
+                        'seed': draw_seed(ev['seed'], row['sample_id'], draw),
+                        'prompt_ids': ids, 'max_tokens': budget,
+                    })
+        unexpected = existing.keys() - expected_keys
+        if unexpected:
+            raise RuntimeError(
+                f'{raw_path}: {len(unexpected)} unexpected (sample_id, draw) rows; choose another --tag'
+            )
+        validated.append((name, out_dir, id_path, raw_path, protocol, existing, rows, expected_keys, bench_jobs))
+
+    jobs, answers, plans = [], {}, {}
+    for name, out_dir, id_path, raw_path, protocol, existing, rows, expected_keys, bench_jobs in validated:
+        write_json(id_path, {'protocol': protocol, 'protocol_sha256': sha256_json(protocol), 'updated': now_iso()})
+        if existing:
+            write_jsonl(raw_path, list(existing.values()))
+        for row, _ in rows:
+            answers[row['sample_id']] = row['answer']
+        jobs.extend(bench_jobs)
+        plans[name] = {
+            'expected': len(expected_keys), 'expected_keys': expected_keys,
+            'raw': raw_path, 'out_dir': out_dir,
+        }
+        log(f'{tag}/{name}: {len(expected_keys)} generations planned, {len(existing)} already saved')
 
     session = None
     if not jobs:
@@ -385,8 +404,9 @@ def _generate(a, cfg, ws, tag, evals_root):
             log(f"{tag}: generated {session['new_generations']} samples ({session['output_tokens']:,} tokens) in {seconds:.1f}s")
 
     for name, plan in plans.items():
-        saved = {(r['sample_id'], r['draw']) for r in read_jsonl(plan['raw'])}
-        complete = len(saved) >= plan['expected']
+        saved_rows = read_jsonl(plan['raw'])
+        saved = {(r['sample_id'], r['draw']) for r in saved_rows}
+        complete = saved == plan['expected_keys'] and len(saved) == len(saved_rows)
         write_json(plan['out_dir'] / 'generation_status.json', {
             'expected': plan['expected'], 'saved': len(saved), 'complete': complete,
             'updated': now_iso(), 'last_session': session,

@@ -63,8 +63,8 @@
   },
   "grading_and_recovery_notes": {
     "historical_eval_grader": "v93-final-segment-last-box/math-verify-0.9.0 (and -timeout-status)",
-    "current_repo_grader": "final-segment-last-box/math-verify-0.9.0-r3",
-    "policy_summary": "Extracts text after the last `<|im_start|>answer` or `</think>` (falling back to full text for plain Instruct models without either tag). It verifies the last `\\boxed{}` before parsing any comma-joined fallback (`how='multi_box'`), and uses Math-Verify tail extraction (`no_box_fallback`) when no box exists. Scoring stops before aggregation if grader failures remain.",
+    "current_repo_grader": "final-segment-last-box/math-verify-0.9.0-r5",
+    "policy_summary": "Extracts text after the last `<|im_start|>answer` or `</think>` (falling back to full text for plain Instruct models without either tag). It verifies the last `\\boxed{}` before parsing any comma-joined fallback (`how='multi_box'`), retains the parsed candidate for `maj@n` clustering, preserves leading decimal points during normalization, and uses Math-Verify tail extraction (`no_box_fallback`) when no box exists. Scoring stops before aggregation if grader failures remain.",
     "historical_timeout_recovery_candidate": {
       "source": "experiments/qfft_v93/configs/grpo/r1_mmr_dr150_scoring_recovery.json (at commit 85f98e3)",
       "target": "qfft_r1_16k_b8_restart_v93 / aime25 / aime25/25 draw 10",
@@ -99,6 +99,6 @@
   },
   "closure_status": {
     "retired_stretch_goal": "An earlier internal RL stretch goal (+2 pp over R1 QFFT-750 on all 5 formal benchmarks) was not met and was retired prior to project closure.",
-    "ci_and_verification_scope": "Repository CI verifies CPU unit tests, offline FakeEngine evaluation/scoring E2E, and Tier-A ledger recomputation. Historical single-GPU training and checkpoint resumes ran on Linux RTX PRO 6000 during experimentation; GPU resume-equivalence benchmarks and single-variable RL ablations are deferred to future work."
+    "ci_and_verification_scope": "Repository CI verifies CPU unit tests, offline FakeEngine evaluation/scoring E2E, and Tier-A ledger recomputation. Small-fixture single-GPU smoke acceptance passed on L4 (`1717a2e`) and Colab G4 (`f45891a`), while full-scale 7B resume-equivalence benchmarks and single-variable RL ablations are deferred to future work."
   }
 }

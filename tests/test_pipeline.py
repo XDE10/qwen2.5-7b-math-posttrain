@@ -1133,3 +1133,144 @@ def test_decontamination_refuses_empty_or_modified_benchmark_cache(tmp_path, mon
     write_jsonl(tmp_path / 'math500.jsonl', [{'sample_id': 'math500/0', 'problem': '2+2', 'answer': '5'}])
     with pytest.raises(ValueError, match='math500.jsonl'):
         prepare_data._ensure_benchmarks(tmp_path)
+
+
+def test_normalize_answer_preserves_leading_decimal_and_latex_commands(tmp_path):
+    assert grading.normalize_answer('.5') == '.5'
+    assert grading.normalize_answer('5.') == '5'
+    assert grading.normalize_answer('.5.') == '.5'
+    assert grading.normalize_answer('0.333...') == '0.333...'
+    assert grading.normalize_answer(r'\leftarrow') == r'\leftarrow'
+    assert grading.normalize_answer(r'\rightarrow') == r'\rightarrow'
+    assert grading.normalize_answer(r'\left(\dfrac{1}{2}\right).') == r'(\frac{1}{2})'
+
+    pytest.importorskip('math_verify')
+    assert grading.equivalent('.5', '5') is False
+    assert grading.equivalent('.5', '0.5') is True
+
+    out_dir = tmp_path / 'decimal_maj'
+    write_jsonl(out_dir / 'raw.jsonl', [
+        {'sample_id': 'p/0', 'draw': 0, 'text': formats.ANSWER_SEP + r'\boxed{5}', 'tokens': 10, 'finish_reason': 'stop'},
+        {'sample_id': 'p/0', 'draw': 1, 'text': formats.ANSWER_SEP + r'\boxed{.5}', 'tokens': 10, 'finish_reason': 'stop'},
+        {'sample_id': 'p/0', 'draw': 2, 'text': formats.ANSWER_SEP + r'\boxed{0.5}', 'tokens': 10, 'finish_reason': 'stop'},
+    ])
+    rows = {'p/0': {'sample_id': 'p/0', 'problem': '1/2', 'answer': '0.5'}}
+    with grading.Grader(workers=1) as grader:
+        summary = score.score_one(grader, out_dir, rows, require_gradable=True)
+    assert summary['status_counts'] == {'correct': 2, 'wrong': 1}
+    assert summary['maj_at_n'] == 1.0
+
+
+def test_boxed_contents_handles_latex_newline_before_closing_brace():
+    assert grading.boxed_contents(r'\boxed{1 \\}') == ['1 \\\\']
+    assert grading.boxed_contents(r'\boxed{\text{a}\\}') == [r'\text{a}\\']
+    assert grading.boxed_contents(r'\boxed{1 \\\}}') == [r'1 \\\}']
+    assert grading.boxed_contents(r'\boxed{x} \boxed{y \\}') == ['x', 'y \\\\']
+    assert grading.boxed_contents(r'\\boxed{42}') == ['42']
+    assert grading.boxed_contents(r'\\\boxed{42}') == ['42']
+
+
+def test_multi_box_wrong_uses_parsed_candidate_and_bounds_no_answer_pred(tmp_path):
+    pytest.importorskip('math_verify')
+    res = grading.grade_text(formats.ANSWER_SEP + r'\boxed{42} and \boxed{$}', '100')
+    assert res['status'] == 'wrong'
+    assert res['how'] == 'multi_box'
+    assert res['pred_full'] == '42, $'
+    assert grading.equivalent(res['pred_full'], '100') is False
+
+    out_dir = tmp_path / 'multi_wrong_maj'
+    write_jsonl(out_dir / 'raw.jsonl', [
+        {'sample_id': 'p/0', 'draw': 0, 'text': formats.ANSWER_SEP + r'\boxed{42} and \boxed{$}', 'tokens': 12, 'finish_reason': 'stop'},
+        {'sample_id': 'p/0', 'draw': 1, 'text': formats.ANSWER_SEP + r'\boxed{100}', 'tokens': 12, 'finish_reason': 'stop'},
+        {'sample_id': 'p/0', 'draw': 2, 'text': formats.ANSWER_SEP + r'\boxed{100}', 'tokens': 12, 'finish_reason': 'stop'},
+    ])
+    rows = {'p/0': {'sample_id': 'p/0', 'problem': 'Evaluate 100', 'answer': '100'}}
+    with grading.Grader(workers=1) as grader:
+        summary = score.score_one(grader, out_dir, rows, require_gradable=True)
+    assert summary['status_counts'] == {'correct': 2, 'wrong': 1}
+    assert summary['maj_at_n'] == 1.0
+
+    long_unparsed = '$' * 600
+    no_ans = grading.grade_text(formats.ANSWER_SEP + rf'\boxed{{{long_unparsed}}}', '100')
+    assert no_ans['status'] == 'no_answer'
+    assert len(no_ans['pred']) == 500
+
+
+def test_generate_deduplicates_benchmarks_and_prevalidates_all_protocols(tmp_path):
+    bench_dir = tmp_path / 'bench'
+    evals_root = tmp_path / 'evals'
+    write_jsonl(bench_dir / 'math500.jsonl', [{'sample_id': 'm/0', 'problem': '2+2', 'answer': '4'}])
+    write_jsonl(bench_dir / 'aime24.jsonl', [{'sample_id': 'a/0', 'problem': '3+3', 'answer': '6'}])
+
+    # Duplicate --benchmarks must not write duplicate draws into raw.jsonl
+    assert cli.main([
+        'generate', '--model', 'base', '--tag', 'dedup', '--suite', 'smoke',
+        '--benchmarks', 'math500,math500', '--bench-dir', str(bench_dir), '--evals-root', str(evals_root),
+        '--engine', 'fake',
+    ]) == 0
+    raw = read_jsonl(evals_root / 'dedup' / 'math500' / 'raw.jsonl', tolerate_torn_tail=False)
+    assert [(r['sample_id'], r['draw']) for r in raw] == [('m/0', 0)]
+
+    # Protocol mismatch on later benchmark must not write identity.json for earlier benchmark
+    write_json(evals_root / 'atomic' / 'aime24' / 'identity.json', {
+        'protocol': {
+            'model': 'other', 'resolved_model': {}, 'prompt_tokenizer': {}, 'vllm_tokenizer': {},
+        },
+    })
+    with pytest.raises(RuntimeError, match='protocol differs'):
+        cli.main([
+            'generate', '--model', 'base', '--tag', 'atomic', '--suite', 'smoke',
+            '--bench-dir', str(bench_dir), '--evals-root', str(evals_root), '--engine', 'fake',
+        ])
+    assert not (evals_root / 'atomic' / 'math500' / 'identity.json').exists()
+
+
+def test_static_jsonl_inputs_reject_torn_tail_and_preserve_numeric_zero(tmp_path):
+    import json
+    from math_posttrain import grpo
+
+    # Numeric 0 answer must not fall back to solution or be dropped
+    stream = [
+        {'sample_id': 'z/0', 'problem': 'Compute one minus one cleanly.', 'answer': 0, 'solution': 'Long prose'},
+        {'sample_id': 'z/1', 'problem': 'Compute two minus two cleanly.', 'answer': 0},
+    ]
+    clean, _ = prepare_data.select_clean_rl_pool(stream, {}, limit=2)
+    assert [r['reference_answer'] for r in clean] == ['0', '0']
+
+    pool_zero = tmp_path / 'pool_zero.jsonl'
+    write_jsonl(pool_zero, [{'sample_id': 'z/0', 'question': '1-1', 'answer': 0}])
+    assert grpo.load_pool(pool_zero)[0]['reference_answer'] == '0'
+
+    # Static JSONLs reject torn trailing lines instead of silently dropping records
+    torn_pool = tmp_path / 'torn_pool.jsonl'
+    torn_pool.write_text('{"sample_id":"a","question":"q1","reference_answer":"1"}\n{"sample_id":"b"\n', encoding='utf-8')
+    with pytest.raises(json.JSONDecodeError):
+        grpo.load_pool(torn_pool)
+
+    torn_bench_dir = tmp_path / 'torn_bench'
+    torn_bench_dir.mkdir()
+    (torn_bench_dir / 'math500.jsonl').write_text(
+        '{"sample_id":"m/0","problem":"2+2","answer":"4"}\n{"sample_id":"m/1"\n', encoding='utf-8',
+    )
+    with pytest.raises(json.JSONDecodeError):
+        decontam.load_benchmarks(torn_bench_dir)
+    with pytest.raises(json.JSONDecodeError):
+        cli.main(['score', '--bench-dir', str(torn_bench_dir), '--evals-root', str(tmp_path / 'evals'), '--tags', 'demo'])
+
+
+def test_cli_rejects_malformed_compare_and_nonpositive_max_steps(tmp_path, monkeypatch):
+    from math_posttrain import grpo, train_sft
+
+    bench_dir = tmp_path / 'bench'
+    write_jsonl(bench_dir / 'math500.jsonl', [{'sample_id': 'm/0', 'problem': '2+2', 'answer': '4'}])
+    monkeypatch.setattr(sys, 'argv', [
+        'score', '--bench-dir', str(bench_dir), '--evals-root', str(tmp_path / 'evals'),
+        '--tags', 'demo', '--compare', 'bad_pair_without_colon',
+    ])
+    with pytest.raises(SystemExit):
+        score.main()
+
+    for mod, name in ((train_sft, 'train_sft'), (grpo, 'grpo')):
+        monkeypatch.setattr(sys, 'argv', [name, '--max-steps', '0'])
+        with pytest.raises(SystemExit):
+            mod.main()

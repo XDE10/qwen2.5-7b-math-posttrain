@@ -16,6 +16,7 @@ except ImportError:  # Allow importing pure-NumPy helpers (reweight_group, cosin
 
 from math_posttrain.grading import _math_verify, _parse_gold, _timeout, clean_reference
 
+# From the pinned upstream 7B YAML, including its literal doubled braces.
 SYSTEM_PROMPT = (
     'A conversation between User and Assistant. The user asks a question, and the Assistant solves it. '
     'The assistant first thinks about the reasoning process in the mind and then provides the user with the answer, '
@@ -168,6 +169,7 @@ class MmrReward:
         formats = [text.count('\n</think>\n') == 1 for text in texts]
         correct = [False] * len(texts)
         adjusted = [None] * len(texts)
+        grader_errors = 0
         groups = sample_id[::self.group]
         if not groups or sample_id != [sid for sid in groups for _ in range(self.group)]:
             raise ValueError(f'Each MMR group must contain {self.group} consecutive completions for one prompt')
@@ -177,33 +179,49 @@ class MmrReward:
             eligible = usable if self.exclude_masked_completions else list(range(start, end))
             if not eligible:
                 continue
-            values = self._score_group(
+            valid, values, group_errors = self._score_group(
                 eligible, texts, completion_ids, reference_answer[start], sample_id[start],
                 formats, length_stops, correct,
             )
-            for i, value in zip(eligible, values.tolist(), strict=True):
+            grader_errors += group_errors
+            for i, value in zip(valid, values.tolist(), strict=True):
                 adjusted[i] = value
         if callable(log_metric):
             log_metric('reward/format_frac', sum(formats) / len(texts))
             log_metric('reward/correct_frac', sum(correct) / len(texts))
             log_metric('reward/length_stops', sum(length_stops))
+            log_metric('reward/grader_error_frac', grader_errors / len(texts))
         return adjusted
 
     def _score_group(self, eligible, texts, completion_ids, reference, sid, formats, length_stops, correct):
+        from math_verify.errors import TimeoutException
+
         t = _timeout(5)
         gold = _parse_gold(self.mv, clean_reference(reference), t)
         if not gold:
             raise ValueError(f'MMR cannot parse the reference for {sid}')
+        valid = []
+        errors = 0
         for i in eligible:
-            answer = [] if length_stops[i] else self.mv.parse(
-                texts[i], extraction_mode='first_match', extraction_config=[self.answer_extraction],
-                parsing_timeout=t, raise_on_error=True,
-            )
-            correct[i] = bool(answer and self.mv.verify(gold, answer, timeout_seconds=t, raise_on_error=True))
+            if length_stops[i]:
+                valid.append(i)
+                continue
+            try:
+                answer = self.mv.parse(
+                    texts[i], extraction_mode='first_match', extraction_config=[self.answer_extraction],
+                    parsing_timeout=t, raise_on_error=True,
+                )
+                correct[i] = bool(answer and self.mv.verify(gold, answer, timeout_seconds=t, raise_on_error=True))
+            except (TimeoutException, Exception):
+                errors += 1
+                continue
+            valid.append(i)
+        if not valid:
+            return [], np.asarray([], dtype=np.float32), errors
         base = [
             float(formats[i]) + 2 * cosine_reward(correct[i], len(completion_ids[i]), self.cap)
-            for i in eligible
+            for i in valid
         ]
         if len(base) == 1:
-            return np.asarray(base, dtype=np.float32)
-        return reweight_group(base, self.embed([texts[i] for i in eligible]))
+            return valid, np.asarray(base, dtype=np.float32), errors
+        return valid, reweight_group(base, self.embed([texts[i] for i in valid])), errors
