@@ -477,6 +477,24 @@ def test_long_prediction_display_does_not_change_majority_clustering(tmp_path, m
     assert [row['pred_full'] for row in scored] == [correct_answer, wrong_answer, wrong_answer]
 
 
+def test_majority_merges_all_draws_before_choosing_plurality(tmp_path):
+    pytest.importorskip('math_verify')
+    wrong = ['2'] * 3 + ['3', '4', '5', '6', '7', '8', '9', '10', '11']
+    correct = ['1', r'\frac{2}{2}', r'\frac{3}{3}', '1.0']
+    write_jsonl(tmp_path / 'raw.jsonl', [
+        {'sample_id': 'p/0', 'draw': draw, 'text': rf'\boxed{{{answer}}}',
+         'tokens': 10, 'finish_reason': 'stop'}
+        for draw, answer in enumerate(wrong + correct)
+    ])
+    rows = {'p/0': {'sample_id': 'p/0', 'answer': '1', 'problem': 'Evaluate 1'}}
+
+    with grading.Grader(workers=1) as grader:
+        summary = score.score_one(grader, tmp_path, rows, require_gradable=True)
+
+    assert summary['status_counts'] == {'correct': 4, 'wrong': 12}
+    assert summary['maj_at_n'] == 1.0
+
+
 def test_equivalence_worker_distinguishes_failure_from_non_equivalence(monkeypatch):
     pytest.importorskip('math_verify')
     from math_verify.errors import TimeoutException
@@ -544,6 +562,54 @@ def test_majority_worker_timeout_invalidates_summary_but_preserves_draw_cache(tm
     assert recovered['maj_at_n'] == 0.0
     assert grader.grade_calls == 1
     assert not failure_path.exists()
+
+
+def test_score_cli_invalidates_aggregate_after_majority_failure(tmp_path, monkeypatch):
+    pytest.importorskip('math_verify')
+    bench_dir = tmp_path / 'benchmarks'
+    evals = tmp_path / 'evals'
+    report_dir = tmp_path / 'reports'
+    out_dir = evals / 'demo' / 'math500'
+    write_jsonl(bench_dir / 'math500.jsonl', [
+        {'sample_id': 'p/0', 'problem': '2+2', 'answer': '4'},
+    ])
+    write_jsonl(out_dir / 'raw.jsonl', [
+        {'sample_id': 'p/0', 'draw': draw, 'text': rf'\boxed{{{answer}}}',
+         'tokens': 10, 'finish_reason': 'stop'}
+        for draw, answer in enumerate(('4', '5'))
+    ])
+
+    class GraderWithInjectedFailure(grading.Grader):
+        failing = False
+
+        def equivalent_many(self, pairs):
+            if self.failing:
+                raise grading.EquivalenceError('comparison worker timed out')
+            return super().equivalent_many(pairs)
+
+    monkeypatch.setattr(score, 'Grader', GraderWithInjectedFailure)
+    monkeypatch.setattr(sys, 'argv', [
+        'score', '--tags', 'demo', '--benchmarks', 'math500', '--workers', '1',
+        '--evals-root', str(evals), '--bench-dir', str(bench_dir), '--report-dir', str(report_dir),
+        '--require-gradable',
+    ])
+    score.main()
+    report = report_dir / 'results.json'
+    assert read_json(report)['results']['demo']['math500']['maj_at_n'] == 1.0
+    assert (report_dir / 'results.md').is_file()
+    write_jsonl(report_dir / 'per_problem_pairs.jsonl', [{'old': True}])
+
+    GraderWithInjectedFailure.failing = True
+    with pytest.raises(grading.EquivalenceError, match='maj@n failed for p/0'):
+        score.main()
+    assert not list(report_dir.iterdir())
+    assert not (out_dir / 'summary.json').exists()
+    assert read_json(out_dir / 'score_failure.json')['phase'] == 'majority_equivalence'
+
+    GraderWithInjectedFailure.failing = False
+    score.main()
+    assert read_json(report)['results']['demo']['math500']['maj_at_n'] == 1.0
+    assert not (out_dir / 'score_failure.json').exists()
 
 
 def test_score_benchmark_hash_mismatch_and_cache_invalidation(tmp_path):

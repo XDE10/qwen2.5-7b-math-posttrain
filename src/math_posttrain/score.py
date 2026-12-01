@@ -22,6 +22,10 @@ GRADABLE_STATUSES = ('correct', 'wrong', 'no_answer')
 REQUIRED_IDENTITY_KEYS = ('resolved_model', 'prompt_tokenizer', 'vllm_tokenizer', 'benchmark_sha256')
 
 
+class UngradableGenerationsError(RuntimeError):
+    """One or more draws could not be graded."""
+
+
 def score_one(grader: Grader, out_dir: Path, rows: dict, *, benchmark_sha256: str | None = None,
               rescore: bool = False, require_gradable: bool = False, strict: bool = False) -> dict | None:
     raw_path = out_dir / 'raw.jsonl'
@@ -147,7 +151,9 @@ def score_one(grader: Grader, out_dir: Path, rows: dict, *, benchmark_sha256: st
                 for r in ungradable[:20]
             ],
         })
-        raise RuntimeError(f'{out_dir}: {len(ungradable)} unscorable generations (status_counts={status_counts})')
+        raise UngradableGenerationsError(
+            f'{out_dir}: {len(ungradable)} unscorable generations (status_counts={status_counts})'
+        )
     by_problem = {}
     for r in records:
         by_problem.setdefault(r['sample_id'], []).append(r)
@@ -263,11 +269,21 @@ def main() -> None:
         for tag in tags:
             table[tag] = {}
             for name, rows in benchmarks.items():
-                summary = score_one(
-                    grader, evals / tag / name, rows,
-                    benchmark_sha256=bench_hashes[name],
-                    rescore=a.rescore, require_gradable=a.require_gradable, strict=a.strict,
-                )
+                try:
+                    summary = score_one(
+                        grader, evals / tag / name, rows,
+                        benchmark_sha256=bench_hashes[name],
+                        rescore=a.rescore, require_gradable=a.require_gradable, strict=a.strict,
+                    )
+                except (EquivalenceError, UngradableGenerationsError):
+                    # A previous aggregate in this destination does not describe the failed scoring run.
+                    for filename in ('results.json', 'results.md', 'per_problem_pairs.jsonl'):
+                        report_path = report_dir / filename
+                        try:
+                            report_path.unlink(missing_ok=True)
+                        except OSError as error:
+                            log(f'WARNING: could not remove stale report {report_path}: {error}')
+                    raise
                 if summary is None:
                     if a.require_gradable and (a.tags or a.benchmarks):
                         raise FileNotFoundError(

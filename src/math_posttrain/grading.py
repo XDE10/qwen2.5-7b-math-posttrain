@@ -369,7 +369,7 @@ class Grader:
                 groups.setdefault(normalize_answer(p), []).append(i)
         if not groups:
             return []
-        keys = sorted(groups, key=lambda k: -len(groups[k]))[:8]
+        keys = sorted(groups, key=lambda k: -len(groups[k]))
         reps = {k: predictions[groups[k][0]] for k in keys}
         pairs = [(a, b) for x, a in enumerate(keys) for b in keys[x + 1:]]
         same = self.equivalent_many([(reps[a], reps[b]) for a, b in pairs]) if pairs else []
